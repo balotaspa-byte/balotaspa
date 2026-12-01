@@ -1,0 +1,185 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isActiveUser() {
+      return request.auth != null
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role in ['CEO', 'VENDEDOR']
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status == 'active';
+    }
+
+    function isActiveAdmin() {
+      return isActiveUser()
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'CEO';
+    }
+
+    function owns(data) {
+      return isActiveUser() && data.userId == request.auth.uid;
+    }
+
+    function validProfile(data) {
+      return data.role in ['CEO', 'VENDEDOR']
+        && data.status in ['active', 'inactive']
+        && data.name is string && data.name.size() > 0
+        && data.commission is number && data.commission >= 0 && data.commission <= 1;
+    }
+
+    function sameBusinessDay(millis) {
+      return millis is int
+        && math.floor((millis - 25200000) / 86400000) ==
+          math.floor((request.time.toMillis() - 25200000) / 86400000);
+    }
+
+    function openDraw(drawId) {
+      let draw = get(/databases/$(database)/documents/draws/$(drawId)).data;
+      let nowMinutes = (request.time.hours() * 60 + request.time.minutes() + 1140) % 1440;
+      let close = draw.get('closeTimeSort', null);
+      return draw.isActive == true && draw.get('drawType', 'normal') != 'special'
+        && (draw.get('results', null) == null || draw.results.size() == 0)
+        && (close == null || (nowMinutes + 1320) % 1440 < (close + 1320) % 1440);
+    }
+
+    // Venta de chance de un solo sorteo abierto del día comercial actual, sin premios. Igual para Admin y Vendedor.
+    function saleTicket(data, ticketId) {
+      return data.id == ticketId && data.userId is string
+        && data.drawIds is list && data.drawIds.size() == 1 && data.drawId == data.drawIds[0]
+        && data.drawEntries is list && data.drawEntries.size() == 1
+        && data.drawEntries[0].drawId == data.drawId
+        && data.entries is list && data.entries.size() > 0
+        && data.drawEntries[0].entries is list && data.drawEntries[0].entries.size() > 0
+        && data.entryTypes == ['CHANCE']
+        && data.total is number && data.total > 0
+        && data.drawEntries[0].subtotal == data.total
+        && validCommission(data)
+        && data.get('totalPrize', 0) == 0 && data.get('isPaid', false) == false
+        && data.hasResults == false && data.isWinner == false
+        && sameBusinessDay(data.timestamp) && openDraw(data.drawId);
+    }
+
+    function validCommission(data) {
+      return data.commissionRateApplied is number
+        && data.commissionRateApplied >= 0 && data.commissionRateApplied <= 1
+        && data.commission is number
+        && math.abs(data.commission - data.total * data.commissionRateApplied) <= 0.011;
+    }
+
+    function newSale(data, ticketId) {
+      let profile = get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+      return owns(data) && saleTicket(data, ticketId)
+        && data.commissionRateApplied == profile.commission
+        && data.get('sellerId', null) == profile.get('sellerId', null)
+        && math.abs(data.timestamp - request.time.toMillis()) <= 300000;
+    }
+
+    function editedSale(data, old, ticketId) {
+      return (isActiveAdmin() || owns(old)) && saleTicket(data, ticketId)
+        && data.userId == old.userId
+        && data.timestamp == old.timestamp
+        && data.drawIds == old.drawIds
+        && data.get('sellerId', null) == old.get('sellerId', null)
+        && data.get('sellerName', null) == old.get('sellerName', null)
+        && data.commissionRateApplied == old.get('commissionRateApplied', null)
+        && data.get('sequenceNumber', null) == old.get('sequenceNumber', null);
+    }
+
+    // Solo Admin, con el sorteo abierto o cerrado: guarda premios al registrar resultados y comisiones.
+    // Nunca cambia lo vendido (total, sorteo, jugadas, cliente, vendedor, hora ni secuencia).
+    function adminTicketMaintenance(data, old) {
+      let changed = data.diff(old).affectedKeys();
+      return isActiveAdmin()
+        && changed.hasOnly(['drawId', 'entries', 'drawEntries', 'totalPrize', 'isWinner', 'hasResults', 'commission', 'commissionRateApplied'])
+        && (!changed.hasAny(['drawId']) || data.drawId == old.drawIds[0])
+        && (!changed.hasAny(['entries']) || (data.entries is list && data.entries.size() == old.entries.size()))
+        && (!changed.hasAny(['drawEntries']) || sameDrawEntryShape(data.drawEntries, old.get('drawEntries', [])))
+        && (!changed.hasAny(['commission', 'commissionRateApplied']) || validCommission(data))
+        && data.get('totalPrize', 0) is number && data.get('totalPrize', 0) >= 0
+        && data.get('isWinner', false) is bool && data.get('hasResults', false) is bool;
+    }
+
+    function sameDrawEntryShape(groups, oldGroups) {
+      return groups is list && groups.size() == oldGroups.size()
+        && (groups.size() == 0 || (groups[0].drawId == oldGroups[0].drawId
+          && groups[0].subtotal == oldGroups[0].subtotal
+          && groups[0].entries is list && groups[0].entries.size() == oldGroups[0].entries.size()));
+    }
+
+    match /users/{uid} {
+      // El perfil propio se puede leer incluso inactivo para explicar el cierre de sesión.
+      allow get: if request.auth != null && (request.auth.uid == uid || isActiveAdmin());
+      allow list: if isActiveAdmin();
+      allow create: if isActiveAdmin() && validProfile(request.resource.data);
+      allow update: if (isActiveAdmin() && validProfile(request.resource.data))
+        || (isActiveUser() && request.auth.uid == uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'pin'])
+          && request.resource.data.name is string && request.resource.data.name.size() > 0
+          && request.resource.data.get('pin', '').matches('^[0-9]{4,6}$'));
+      allow delete: if isActiveAdmin();
+    }
+
+    match /draws/{drawId} {
+      allow read: if isActiveUser();
+      allow create, update: if isActiveAdmin()
+        && !request.resource.data.keys().hasAny(['excessBaseline', 'excessThreshold']);
+      allow delete: if isActiveAdmin();
+    }
+
+    match /drawAdminSettings/{drawId} {
+      allow read, write: if isActiveAdmin();
+    }
+
+    match /gameSettings/{settingId} {
+      allow get: if isActiveAdmin()
+        || (isActiveUser() && settingId in ['general', 'pale', 'billete']);
+      allow list, write: if isActiveAdmin();
+    }
+
+    match /tickets/{ticketId} {
+      allow read: if isActiveAdmin() || owns(resource.data);
+      // Al cerrar el sorteo nadie (ni Admin) registra, modifica ni elimina ventas.
+      allow create: if newSale(request.resource.data, ticketId);
+      allow update: if editedSale(request.resource.data, resource.data, ticketId)
+        || adminTicketMaintenance(request.resource.data, resource.data);
+      allow delete: if (isActiveAdmin() || owns(resource.data))
+        && resource.data.drawIds.size() == 1 && sameBusinessDay(resource.data.timestamp)
+        && openDraw(resource.data.drawIds[0]);
+    }
+
+    match /archiveRecords/{id} {
+      allow read: if isActiveAdmin() || owns(resource.data);
+      allow write: if isActiveAdmin();
+    }
+
+    match /archivesDaily/{id} {
+      allow read: if isActiveAdmin() || owns(resource.data);
+      allow write: if isActiveAdmin();
+
+      match /draws/{drawId} {
+        allow read: if isActiveAdmin()
+          || owns(get(/databases/$(database)/documents/archivesDaily/$(id)).data);
+        allow write: if isActiveAdmin();
+      }
+    }
+
+    match /archives/{id} {
+      allow read, write: if isActiveAdmin();
+    }
+
+    match /betsControl/{id} {
+      allow read, write: if isActiveAdmin();
+    }
+
+    // Contador del límite general de ventas (solo existe mientras el límite general está activo).
+    // La app nativa lo valida en una transacción; Admin lo reconstruye al guardar límites y lo borra al reiniciar ventas.
+    match /saleCounters/{counterId} {
+      allow read: if isActiveUser();
+      allow create, update: if isActiveUser()
+        && request.resource.data.keys().hasOnly(['drawId', 'businessDate', 'numbers'])
+        && request.resource.data.drawId is string
+        && request.resource.data.businessDate is string
+        && request.resource.data.businessDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && counterId == request.resource.data.drawId + '_' + request.resource.data.businessDate
+        && request.resource.data.numbers is map;
+      allow delete: if isActiveAdmin();
+    }
+  }
+}

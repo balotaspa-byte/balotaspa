@@ -1,0 +1,107 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
+  --color-brand-primary: #a855f7;
+  --color-brand-strong: #c084fc;
+  --color-brand-dark: #581c87;
+  --color-brand-glow: #e9d5ff;
+  --color-dark-bg: #170d2c;
+  --color-card-bg: #25173f;
+  --color-button-dark: #33254a;
+}
+
+@layer base {
+  html, body, #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background:
+      radial-gradient(1200px 500px at 20% -20%, rgba(168, 85, 247, 0.18), transparent 55%),
+      radial-gradient(900px 380px at 100% 0%, rgba(124, 58, 237, 0.12), transparent 50%),
+      var(--color-dark-bg);
+    color: #f8fafc;
+    -webkit-tap-highlight-color: transparent;
+    font-family: var(--font-sans);
+  }
+
+  .safe-area-bottom {
+    padding-bottom: env(safe-area-inset-bottom, 0.5rem);
+  }
+}
+
+@layer components {
+  /* Keep each settings field visually grouped with its label and control. */
+  .form-group {
+    @apply relative rounded-xl border border-white/10 bg-white/5 p-3 transition-colors;
+  }
+
+  /* Label Styling */
+  .form-group > label, .form-group-inline > label {
+    @apply block text-[10px] font-black text-slate-400 uppercase tracking-widest mb-2;
+  }
+
+  /* Input fields are now VISIBLE by default */
+  .form-group input,
+  .form-group select,
+  .form-group textarea {
+    @apply w-full bg-dark-bg border border-white/10 rounded-lg px-3 py-2.5 text-sm text-white outline-none placeholder:text-slate-500 transition-colors;
+    @apply focus:border-brand-primary/80 focus:ring-0;
+  }
+  
+  /* Special layout for inline items like toggles */
+  .form-group-inline {
+      @apply rounded-2xl border border-white/10 bg-white/5 px-4 py-3 transition-all flex items-center justify-between;
+  }
+   .form-group-inline > label {
+    @apply text-xs font-bold text-white uppercase tracking-wider mb-0;
+  }
+
+  /* Compact variant shared by every settings form and modal. */
+  .form-compact .form-group {
+    @apply p-0 border-0 bg-transparent;
+  }
+  .form-compact .form-group > label {
+    @apply mb-0.5 text-slate-200 whitespace-nowrap;
+  }
+  .form-compact .form-group > input,
+  .form-compact .form-group > select {
+    @apply py-1.5 border-white/20;
+  }
+  .form-compact .form-group-inline {
+    @apply px-3 py-2;
+  }
+}
+
+
+::-webkit-scrollbar {
+  width: 3px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #4c326b;
+  border-radius: 10px;
+}
+
+.glass-card {
+  background: linear-gradient(160deg, rgba(37, 23, 63, 0.82), rgba(23, 13, 44, 0.92));
+  backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 255, 255, 0.05);
+  box-shadow: 0 10px 24px rgba(2, 6, 23, 0.35);
+}
+
+.keypad-button {
+  @apply flex items-center justify-center text-white text-lg font-bold rounded-lg transition-colors h-[58px];
+  background: linear-gradient(160deg, rgba(51, 37, 74, 0.85), rgba(37, 23, 63, 0.95));
+  border: 1px solid rgba(255, 255, 255, 0.05);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 4px 12px rgba(2, 6, 23, 0.25);
+}
+
+.keypad-button:active {
+  background: linear-gradient(160deg, rgba(76, 50, 107, 0.95), rgba(51, 37, 74, 0.95));
+}

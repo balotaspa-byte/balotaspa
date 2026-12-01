@@ -1,0 +1,1682 @@
+package com.byrios.balotaspa.core
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.os.SystemClock
+import android.util.Log
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import com.byrios.balotaspa.BuildConfig
+import com.byrios.balotaspa.loginEmailForUsername
+import com.google.android.gms.tasks.Task
+import com.google.firebase.FirebaseApp
+import com.google.firebase.FirebaseNetworkException
+import com.google.firebase.Timestamp
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseAuthInvalidCredentialsException
+import com.google.firebase.auth.FirebaseAuthInvalidUserException
+import com.google.firebase.auth.FirebaseAuthUserCollisionException
+import com.google.firebase.auth.FirebaseUser
+import com.google.firebase.firestore.DocumentChange
+import com.google.firebase.firestore.DocumentReference
+import com.google.firebase.firestore.FieldValue
+import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.ListenerRegistration
+import com.google.firebase.firestore.Query
+import com.google.firebase.firestore.SetOptions
+import com.google.firebase.firestore.Source
+import java.math.BigInteger
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.tasks.await
+import org.json.JSONObject
+
+/** Totals of the tickets loaded in the store (port of useStore.getGlobalStats). */
+data class GlobalStats(
+    val totalSales: Double,
+    val totalCommission: Double,
+    val totalPrizes: Double,
+    val utility: Double,
+)
+
+/**
+ * Whole app state (port of useStore.ts + AuthProvider.tsx + App.tsx connectivity logic).
+ * State is exposed as Compose snapshot state; every mutation happens on the main thread.
+ * Suspend actions throw [StoreException] with a user-facing Spanish message.
+ */
+class AppStore(context: Context) {
+    private val appContext: Context = context.applicationContext
+    private val auth: FirebaseAuth = FirebaseAuth.getInstance()
+    private val db: FirebaseFirestore = FirebaseFirestore.getInstance()
+    private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val adminEmail: String = BuildConfig.ADMIN_LOGIN_EMAIL
+    private val connectivityManager: ConnectivityManager? = appContext.getSystemService(ConnectivityManager::class.java)
+
+    // ---------------------------------------------------------------------
+    // Auth / session state
+    // ---------------------------------------------------------------------
+
+    /** True while Firebase restores the session or the profile is validated. */
+    var authLoading by mutableStateOf(true)
+        private set
+    var authError by mutableStateOf<String?>(null)
+        private set
+    /** Null means "show the login screen". */
+    var currentUser by mutableStateOf<AppUser?>(null)
+        private set
+    /** Name shown in the daily welcome overlay (null when hidden). */
+    var welcomeName by mutableStateOf<String?>(null)
+        private set
+    val showWelcome: Boolean get() = welcomeName != null
+    /** Username to prefill in the login form (web localStorage 'lottopro_remembered_email'). */
+    var rememberedUsername by mutableStateOf("")
+        private set
+    /** Initial state of the "Recordar usuario" checkbox. */
+    var isUserRemembered by mutableStateOf(false)
+        private set
+
+    /** False shows the blocking "Sin conexión" screen (web App.tsx). */
+    var isOnline by mutableStateOf(true)
+        private set
+    var isCheckingConnection by mutableStateOf(false)
+        private set
+
+    // ---------------------------------------------------------------------
+    // Data state
+    // ---------------------------------------------------------------------
+
+    var draws by mutableStateOf<List<Draw>>(emptyList())
+        private set
+    /** Tickets of the current business day (all users for CEO, own otherwise), newest first, prizes recalculated. */
+    var tickets by mutableStateOf<List<Ticket>>(emptyList())
+        private set
+    /** All profiles (CEO only; empty for other roles). */
+    var users by mutableStateOf<List<AppUser>>(emptyList())
+        private set
+    var settings by mutableStateOf(AppSettings())
+        private set
+    var isTicketsRefreshing by mutableStateOf(false)
+        private set
+    var lastTicketsSyncAt by mutableStateOf<Long?>(null)
+        private set
+    var nextTicketSequence by mutableIntStateOf(prefs.getInt(KEY_NEXT_SEQUENCE, 1))
+        private set
+    /** Increments every time the app returns to the foreground (use as `rememberMinuteTick(store.resumeTick)`). */
+    var resumeTick by mutableIntStateOf(0)
+        private set
+
+    private val lastSelectedDrawIdState = mutableStateOf(prefs.getString(KEY_LAST_DRAW, null))
+    /** Persisted in SharedPreferences (the web keeps it only in memory). */
+    var lastSelectedDrawId: String?
+        get() = lastSelectedDrawIdState.value
+        set(value) {
+            lastSelectedDrawIdState.value = value
+            prefs.edit().apply { if (value == null) remove(KEY_LAST_DRAW) else putString(KEY_LAST_DRAW, value) }.apply()
+        }
+
+    private val currentPageState = mutableStateOf(
+        prefs.getString(KEY_CURRENT_PAGE, null)?.let { name -> Page.entries.firstOrNull { it.name == name } } ?: Page.SALES,
+    )
+    var currentPage: Page
+        get() = currentPageState.value
+        set(value) {
+            currentPageState.value = value
+            prefs.edit().putString(KEY_CURRENT_PAGE, value.name).apply()
+        }
+
+    /** Ticket to copy into the sales form (web `reusedTicket`). */
+    var reusedTicket by mutableStateOf<Ticket?>(null)
+    /** Draws being edited; [updateTicket] uses it by default and clears it after saving. */
+    var editingDrawIds by mutableStateOf<List<String>?>(null)
+    private val editingTicketState = mutableStateOf<Ticket?>(null)
+    /** Ticket being edited; setting null also clears [editingDrawIds] (web setEditingTicket). */
+    var editingTicket: Ticket?
+        get() = editingTicketState.value
+        set(value) {
+            editingTicketState.value = value
+            if (value == null) editingDrawIds = null
+        }
+
+    // ---------------------------------------------------------------------
+    // Internal state
+    // ---------------------------------------------------------------------
+
+    private var manualLogin = false
+    private var forcedLogoutMessage: String? = null
+    private var authJob: Job? = null
+    private var welcomeJob: Job? = null
+    private var ticketsOwnerId: String? = null
+    /** Usuario cuyo listener de tickets del día ya respondió (requisito para validar límites por vendedor). */
+    private var ticketsLoadedFor by mutableStateOf<String?>(null)
+    /** Caché de `saleCounters` por id; solo la usan los vendedores (el Admin suma sus tickets en vivo). */
+    private var sharedSaleCounters by mutableStateOf<Map<String, SaleUsage>>(emptyMap())
+    private var adminDrawSettings: Map<String, Map<String, Any?>> = emptyMap()
+    private var refreshTick = 0
+    private var subscriptionKey: String? = null
+    private val dataListeners = mutableListOf<ListenerRegistration>()
+    private var connectionCheck: Deferred<Boolean>? = null
+    private var lastConnectionCheckAt = 0L
+    private var offlineRetryJob: Job? = null
+    private var closed = false
+
+    private val authStateListener = FirebaseAuth.AuthStateListener { firebaseAuth ->
+        handleAuthState(firebaseAuth.currentUser)
+    }
+
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            scope.launch { refreshConnectionState(force = true) }
+        }
+
+        override fun onLost(network: Network) {
+            scope.launch { refreshConnectionState(force = true) }
+        }
+    }
+
+    init {
+        prefs.getString(KEY_REMEMBERED_USERNAME, null)?.takeIf { it.isNotEmpty() }?.let { saved ->
+            rememberedUsername = com.byrios.balotaspa.core.rememberedUsername(saved, adminEmail)
+            isUserRemembered = true
+        }
+        ServerTime.startPeriodicSync()
+        runCatching { connectivityManager?.registerDefaultNetworkCallback(networkCallback) }
+            .onFailure { Log.w(TAG, "No se pudo registrar el monitor de red", it) }
+        scope.launch { refreshConnectionState(force = true) }
+        auth.addAuthStateListener(authStateListener)
+    }
+
+    // ---------------------------------------------------------------------
+    // Auth
+    // ---------------------------------------------------------------------
+
+    fun dismissWelcome() {
+        welcomeJob?.cancel()
+        welcomeJob = null
+        welcomeName = null
+    }
+
+    fun clearAuthError() {
+        authError = null
+    }
+
+    /** Port of AuthProvider.handleLogin (same validation and messages). */
+    fun signIn(username: String, password: String, rememberUser: Boolean) {
+        authError = null
+        if (username.isBlank() || password.isBlank()) {
+            authError = "Usuario y contraseña son requeridos."
+            return
+        }
+        val loginEmail = try {
+            loginEmailForUsername(username, adminEmail)
+        } catch (error: IllegalArgumentException) {
+            authError = error.message ?: "No se pudo validar el usuario."
+            return
+        }
+        authLoading = true
+        manualLogin = true
+        if (rememberUser) {
+            val normalized = normalizeUsername(username)
+            prefs.edit().putString(KEY_REMEMBERED_USERNAME, normalized).apply()
+            rememberedUsername = com.byrios.balotaspa.core.rememberedUsername(normalized, adminEmail)
+            isUserRemembered = true
+        } else {
+            prefs.edit().remove(KEY_REMEMBERED_USERNAME).apply()
+            rememberedUsername = ""
+            isUserRemembered = false
+        }
+        scope.launch {
+            try {
+                auth.signInWithEmailAndPassword(loginEmail, password).await()
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                Log.w(TAG, "Login failed", error)
+                manualLogin = false
+                authError = signInErrorMessage(error)
+                authLoading = false
+            }
+        }
+    }
+
+    /** Port of Sidebar.handleLogout. */
+    fun signOut() {
+        manualLogin = false
+        dismissWelcome()
+        auth.signOut()
+        applyCurrentUser(null)
+    }
+
+    private fun signInErrorMessage(error: Exception): String = when {
+        error is FirebaseAuthInvalidCredentialsException -> "Usuario o contraseña incorrecta"
+        error is FirebaseAuthInvalidUserException && error.errorCode != "ERROR_USER_DISABLED" -> "Usuario o contraseña incorrecta"
+        error is FirebaseNetworkException -> "No se pudo conectar con el servicio de acceso. Comprueba internet e intenta de nuevo."
+        else -> "No se pudo conectar con el servicio de acceso. Intenta de nuevo."
+    }
+
+    private fun handleAuthState(firebaseUser: FirebaseUser?) {
+        if (closed) return
+        if (firebaseUser != null && currentUser?.id == firebaseUser.uid && authJob?.isActive != true && !manualLogin) return
+        authJob?.cancel()
+        authError = null
+
+        if (firebaseUser == null) {
+            applyCurrentUser(null)
+            authError = forcedLogoutMessage
+            forcedLogoutMessage = null
+            manualLogin = false
+            authLoading = false
+            return
+        }
+
+        authLoading = true
+
+        authJob = scope.launch {
+            try {
+                val userData = fetchProfile(firebaseUser.uid)
+                if (userData.status != "active") {
+                    manualLogin = false
+                    forcedLogoutMessage = "Tu cuenta fue desactivada. Contacta al administrador."
+                    auth.signOut()
+                    applyCurrentUser(null)
+                } else {
+                    applyCurrentUser(userData)
+                    if (manualLogin) {
+                        manualLogin = false
+                        showDailyWelcome(firebaseUser.uid, userData.name)
+                    }
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                manualLogin = false
+                Log.e(TAG, "Auth state change error", error)
+                val message = if (error is FirebaseFirestoreException && error.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+                    "Firebase no permite validar tu perfil. Contacta al administrador."
+                } else {
+                    "No se pudo validar tu cuenta. Comprueba tu conexión o contacta al administrador."
+                }
+                authError = message
+                if (auth.currentUser != null) {
+                    // Keep a message after the sign-out callback (the web loses the generic one).
+                    if (forcedLogoutMessage == null) forcedLogoutMessage = message
+                    auth.signOut()
+                } else {
+                    forcedLogoutMessage = null
+                }
+                applyCurrentUser(null)
+            }
+            authLoading = false
+        }
+    }
+
+    private suspend fun fetchProfile(uid: String): AppUser {
+        val snapshot = db.collection("users").document(uid).get(Source.SERVER).await()
+        if (!snapshot.exists()) {
+            forcedLogoutMessage = "La cuenta no tiene un perfil configurado. Contacta al administrador."
+            throw IllegalStateException("User profile not found in database.")
+        }
+        val data: Map<String, Any?> = snapshot.data ?: emptyMap()
+        if (normalizeUserRole(data["role"]) == null) {
+            forcedLogoutMessage = "El rol de esta cuenta ya no está disponible. Contacta al administrador."
+            throw IllegalStateException("Unsupported user role.")
+        }
+        return appUserFromMap(snapshot.id, data) ?: throw IllegalStateException("Invalid user profile.")
+    }
+
+    private fun showDailyWelcome(uid: String, name: String) {
+        val key = "$KEY_WELCOME_PREFIX$uid"
+        val businessDate = getBusinessDate()
+        if (prefs.getString(key, null) == businessDate) return
+        prefs.edit().putString(key, businessDate).apply()
+        welcomeJob?.cancel()
+        welcomeName = name
+        welcomeJob = scope.launch {
+            delay(WELCOME_DURATION_MS)
+            welcomeName = null
+        }
+    }
+
+    private fun applyCurrentUser(user: AppUser?) {
+        val accepted = user?.takeIf { it.status == "active" }
+        if (currentUser?.id != accepted?.id || currentUser?.role != accepted?.role) {
+            tickets = emptyList()
+            ticketsLoadedFor = null
+            sharedSaleCounters = emptyMap()
+            users = emptyList()
+            adminDrawSettings = emptyMap()
+            draws = emptyList()
+            settings = AppSettings()
+            reusedTicket = null
+            editingTicket = null
+            currentPage = Page.SALES
+        }
+        currentUser = accepted
+        saveCachedUser(accepted)
+        ensureSubscriptions()
+    }
+
+    private fun forceLogout(message: String) {
+        manualLogin = false
+        forcedLogoutMessage = message
+        applyCurrentUser(null)
+        auth.signOut()
+    }
+
+    private fun requireActiveUser(): AppUser {
+        val user = currentUser
+        if (user == null || user.status != "active" || auth.currentUser?.uid != user.id) {
+            throw StoreException("Inicia sesión con una cuenta activa.")
+        }
+        return user
+    }
+
+    private fun requireAdmin() {
+        if (requireActiveUser().role != UserRole.CEO) throw StoreException("Solo el administrador puede realizar esta acción.")
+    }
+
+    private fun withAdminDrawSettings(draw: Draw): Draw =
+        drawFromMap(draw.id, draw.toPublicFirestore() + adminDrawSettings[draw.id].orEmpty()) ?: draw
+
+    // ---------------------------------------------------------------------
+    // Connectivity (App.tsx refreshConnectionState / checkConnectivity)
+    // ---------------------------------------------------------------------
+
+    /** Forces a connectivity check (button "Reintentar" of the offline screen). */
+    fun retryConnection() {
+        scope.launch { refreshConnectionState(force = true) }
+    }
+
+    /** Same as [retryConnection] but suspends until the check finishes; returns true when online. */
+    suspend fun checkConnection(): Boolean = refreshConnectionState(force = true)
+
+    /** Call from Activity.onResume (web `visibilitychange` -> visible). */
+    fun onAppResumed() {
+        resumeTick++
+        scope.launch { refreshConnectionState(force = false) }
+        scope.launch { ServerTime.sync() }
+    }
+
+    private suspend fun refreshConnectionState(force: Boolean): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        if (!force && lastConnectionCheckAt != 0L && now - lastConnectionCheckAt < CONNECTION_CHECK_THROTTLE_MS) return isOnline
+        connectionCheck?.takeIf { it.isActive }?.let { return it.await() }
+
+        lastConnectionCheckAt = now
+        isCheckingConnection = true
+        val check = scope.async {
+            val reachable = checkConnectivity()
+            applyOnline(reachable)
+            reachable
+        }
+        connectionCheck = check
+        return try {
+            check.await()
+        } finally {
+            if (connectionCheck === check) {
+                connectionCheck = null
+                isCheckingConnection = false
+            }
+        }
+    }
+
+    private suspend fun checkConnectivity(): Boolean {
+        if (!hasNetwork()) return false
+        repeat(CONNECTION_ATTEMPTS) {
+            if (ServerTime.sync()) return true
+            if (!hasNetwork()) return false
+            delay(CONNECTION_RETRY_DELAY_MS)
+        }
+        return false
+    }
+
+    private fun hasNetwork(): Boolean {
+        val manager = connectivityManager ?: return true
+        return runCatching {
+            val network = manager.activeNetwork ?: return false
+            manager.getNetworkCapabilities(network)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+        }.getOrDefault(true)
+    }
+
+    private fun applyOnline(reachable: Boolean) {
+        isOnline = reachable
+        if (reachable) {
+            offlineRetryJob?.cancel()
+            offlineRetryJob = null
+        } else if (offlineRetryJob?.isActive != true) {
+            offlineRetryJob = scope.launch {
+                while (isActive) {
+                    delay(OFFLINE_RETRY_MS)
+                    refreshConnectionState(force = true)
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Live data subscriptions (AuthProvider effect keyed by id | role | refreshTick)
+    // ---------------------------------------------------------------------
+
+    /** Port of utils/softRefresh: re-enables the network and re-subscribes every listener. */
+    fun softRefresh() {
+        db.enableNetwork().addOnFailureListener { Log.w(TAG, "enableNetwork failed", it) }
+        refreshTick++
+        ensureSubscriptions()
+    }
+
+    /** [softRefresh] plus the 600 ms wait of the web (for pull-to-refresh indicators). */
+    suspend fun refresh() {
+        softRefresh()
+        delay(SOFT_REFRESH_WAIT_MS)
+    }
+
+    private fun ensureSubscriptions() {
+        if (closed) return
+        val user = currentUser
+        val key = user?.let { "${it.id}|${it.role.wire}|$refreshTick" }
+        if (key == subscriptionKey) return
+        stopDataSubscriptions()
+        subscriptionKey = key
+        if (user == null) {
+            tickets = emptyList()
+            users = emptyList()
+            ticketsOwnerId = null
+            ticketsLoadedFor = null
+            isTicketsRefreshing = false
+            return
+        }
+        startDataSubscriptions(user)
+    }
+
+    private fun stopDataSubscriptions() {
+        dataListeners.forEach { it.remove() }
+        dataListeners.clear()
+    }
+
+    private fun startDataSubscriptions(user: AppUser) {
+        val today = getBusinessDate()
+        tickets = if (ticketsOwnerId == user.id) tickets.filter { getBusinessDateForTimestamp(it.timestamp) == today } else emptyList()
+        if (ticketsOwnerId != user.id) ticketsLoadedFor = null
+        ticketsOwnerId = user.id
+        isTicketsRefreshing = true
+        if (user.role != UserRole.CEO) users = emptyList()
+
+        var receivedDrawsSnapshot = false
+        dataListeners += db.collection("draws").addSnapshotListener { snapshot, error ->
+            if (currentUser?.id != user.id || currentUser?.role != user.role) return@addSnapshotListener
+            if (error != null || snapshot == null) {
+                Log.e(TAG, "Draws subscription error", error)
+                return@addSnapshotListener
+            }
+            val remoteDraws = snapshot.documents.mapNotNull { drawFromMap(it.id, it.data ?: emptyMap()) }
+                .map(::withAdminDrawSettings)
+            val previousDraws = draws
+            val shouldRecalculate = !receivedDrawsSnapshot || snapshot.documentChanges.any { change ->
+                if (change.type != DocumentChange.Type.MODIFIED) return@any true
+                val next = drawFromMap(change.document.id, change.document.data) ?: return@any true
+                !isExcessOnlyDrawChange(previousDraws.firstOrNull { it.id == change.document.id }, next)
+            }
+            receivedDrawsSnapshot = true
+            val remoteIds = remoteDraws.map { it.id }.toSet()
+            draws = remoteDraws + previousDraws.filter { it.id !in remoteIds && it.results != null }
+            if (shouldRecalculate) recalculatePrizes()
+        }
+
+        val ticketsBase: Query = if (user.role == UserRole.CEO) {
+            db.collection("tickets")
+        } else {
+            db.collection("tickets").whereEqualTo("userId", user.id)
+        }
+        val ticketsQuery = ticketsBase
+            .whereGreaterThanOrEqualTo("timestamp", getBusinessDayStart())
+            .orderBy("timestamp", Query.Direction.DESCENDING)
+        dataListeners += ticketsQuery.addSnapshotListener { snapshot, error ->
+            if (currentUser?.id != user.id || currentUser?.role != user.role) return@addSnapshotListener
+            if (error != null || snapshot == null) {
+                isTicketsRefreshing = false
+                Log.e(TAG, "Tickets subscription error", error)
+                return@addSnapshotListener
+            }
+            val businessDate = getBusinessDate()
+            tickets = snapshot.documents
+                .mapNotNull { ticketFromMap(it.id, it.data ?: emptyMap()) }
+                .filter { getBusinessDateForTimestamp(it.timestamp) == businessDate }
+                .sortedByDescending { it.timestamp }
+            ticketsOwnerId = user.id
+            ticketsLoadedFor = user.id
+            lastTicketsSyncAt = System.currentTimeMillis()
+            isTicketsRefreshing = false
+            recalculatePrizes()
+        }
+
+        val settingsRef = db.collection("gameSettings")
+        dataListeners += settingsRef.document("general").addSnapshotListener { snapshot, error ->
+            if (currentUser?.id != user.id || currentUser?.role != user.role) return@addSnapshotListener
+            if (error != null || snapshot == null) {
+                Log.e(TAG, "General settings subscription error", error)
+                return@addSnapshotListener
+            }
+            if (!snapshot.exists()) return@addSnapshotListener
+            val data: Map<String, Any?> = snapshot.data ?: emptyMap()
+            val resetAt = millisOf(data["sessionResetAt"]) ?: 0L
+            val lastSignInAt = auth.currentUser?.metadata?.lastSignInTimestamp
+            if (resetAt > 0 && lastSignInAt != null && lastSignInAt > 0 && resetAt > lastSignInAt) {
+                forcedLogoutMessage = "Tu sesión se cerró al iniciar el nuevo día. Inicia sesión nuevamente."
+                manualLogin = false
+                lastSelectedDrawId = null
+                applyCurrentUser(null)
+                auth.signOut()
+                return@addSnapshotListener
+            }
+            settings = settings.mergeGeneral(data)
+        }
+        dataListeners += settingsRef.document("pale").addSnapshotListener { snapshot, error ->
+            if (currentUser?.id != user.id || currentUser?.role != user.role) return@addSnapshotListener
+            if (error != null || snapshot == null) {
+                Log.e(TAG, "Pale settings subscription error", error)
+                return@addSnapshotListener
+            }
+            val data = snapshot.data ?: return@addSnapshotListener
+            settings = settings.copy(pale = settings.pale.merge(data))
+        }
+        dataListeners += settingsRef.document("billete").addSnapshotListener { snapshot, error ->
+            if (currentUser?.id != user.id || currentUser?.role != user.role) return@addSnapshotListener
+            if (error != null || snapshot == null) {
+                Log.e(TAG, "Billete settings subscription error", error)
+                return@addSnapshotListener
+            }
+            val data = snapshot.data ?: return@addSnapshotListener
+            settings = settings.copy(billete = settings.billete.merge(data))
+        }
+
+        dataListeners += db.collection("users").document(user.id).addSnapshotListener { snapshot, error ->
+            if (currentUser?.id != user.id) return@addSnapshotListener
+            if (error != null || snapshot == null) {
+                Log.e(TAG, "Profile subscription error", error)
+                if (error?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+                    forceLogout("No se pudo verificar el acceso de tu cuenta. Inicia sesión nuevamente.")
+                }
+                return@addSnapshotListener
+            }
+            if (snapshot.metadata.isFromCache && !snapshot.exists()) return@addSnapshotListener
+            val profileData: Map<String, Any?>? = if (snapshot.exists()) snapshot.data else null
+            val role = profileData?.let { normalizeUserRole(it["role"]) }
+            val profile = if (profileData != null && role != null) appUserFromMap(snapshot.id, profileData) else null
+            if (profile == null || profile.status != "active") {
+                forceLogout(
+                    if (profileData != null && role == null) {
+                        "El rol de esta cuenta ya no está disponible. Contacta al administrador."
+                    } else {
+                        "Tu cuenta fue desactivada. Contacta al administrador."
+                    },
+                )
+                return@addSnapshotListener
+            }
+            applyCurrentUser(profile)
+        }
+
+        if (user.role == UserRole.CEO) {
+            dataListeners += db.collection("drawAdminSettings").addSnapshotListener { snapshot, error ->
+                if (currentUser?.id != user.id || currentUser?.role != UserRole.CEO) return@addSnapshotListener
+                if (error != null || snapshot == null) {
+                    Log.e(TAG, "Private draw settings subscription error", error)
+                    return@addSnapshotListener
+                }
+                adminDrawSettings = snapshot.documents.associate { it.id to (it.data ?: emptyMap()) }
+                draws = draws.map(::withAdminDrawSettings)
+            }
+            dataListeners += db.collection("users").addSnapshotListener { snapshot, error ->
+                if (currentUser?.id != user.id || currentUser?.role != UserRole.CEO) return@addSnapshotListener
+                if (error != null || snapshot == null) {
+                    Log.e(TAG, "Users subscription error", error)
+                    return@addSnapshotListener
+                }
+                users = snapshot.documents.mapNotNull { userDoc ->
+                    appUserFromMap(userDoc.id, userDoc.data ?: emptyMap()).also {
+                        if (it == null) Log.w(TAG, "Usuario omitido por rol no compatible: ${userDoc.id}")
+                    }
+                }
+            }
+        }
+    }
+
+    /** Removes every listener and cancels pending work. The store cannot be used afterwards. */
+    fun close() {
+        closed = true
+        auth.removeAuthStateListener(authStateListener)
+        stopDataSubscriptions()
+        subscriptionKey = null
+        runCatching { connectivityManager?.unregisterNetworkCallback(networkCallback) }
+        ServerTime.stopPeriodicSync()
+        scope.cancel()
+    }
+
+    // ---------------------------------------------------------------------
+    // Derived data
+    // ---------------------------------------------------------------------
+
+    /** Port of useStore.recalculatePrizes: recomputes prizes of [ticketIds] (all when null/empty). */
+    fun recalculatePrizes(ticketIds: Collection<String>? = null) {
+        val targets = ticketIds?.takeIf { it.isNotEmpty() }?.toSet()
+        val drawMap = draws.associateBy { it.id }
+        val currentSettings = settings
+        tickets = tickets.map { ticket ->
+            if (targets == null || ticket.id in targets) recalculateTicketPrizes(ticket, drawMap, currentSettings) else ticket
+        }
+    }
+
+    /** Tickets with prizes computed from the current draws/results and settings (does not modify state). */
+    fun recalculatedTickets(): List<Ticket> = recalculateTicketPrizes(tickets, draws, settings)
+
+    fun getGlobalStats(): GlobalStats {
+        val totalSales = tickets.sumOf { it.total }
+        val totalCommission = toFixed2(tickets.sumOf { it.commission })
+        val totalPrizes = tickets.sumOf { it.totalPrize ?: 0.0 }
+        return GlobalStats(totalSales, totalCommission, totalPrizes, toFixed2(totalSales - totalCommission - totalPrizes))
+    }
+
+    fun incrementSequence() {
+        nextTicketSequence += 1
+        prefs.edit().putInt(KEY_NEXT_SEQUENCE, nextTicketSequence).apply()
+    }
+
+    // ---------------------------------------------------------------------
+    // Draw actions
+    // ---------------------------------------------------------------------
+
+    /** setDoc draws/{id} (local state is updated first, like the web). */
+    suspend fun addDraw(draw: Draw) {
+        requireAdmin()
+        guarded("No se pudo guardar el sorteo.") {
+            db.collection("draws").document(draw.id).set(nonNullValues(draw.toPublicFirestore())).await()
+        }
+        draws = draws.filterNot { it.id == draw.id } + draw
+    }
+
+    /**
+     * setDoc merge of [changes] (Draw field names; model values are converted with [firestoreValue]).
+     * Null values are omitted like `undefined` in the web; use FieldValue.delete() to remove a field.
+     */
+    suspend fun updateDraw(id: String, changes: Map<String, Any?>) {
+        requireAdmin()
+        if (changes.keys.any { it == "excessBaseline" || it == "excessThreshold" }) {
+            throw StoreException("Los excedentes se guardan en la configuración privada del administrador.")
+        }
+        guarded("No se pudo actualizar el sorteo.") {
+            db.collection("draws").document(id).set(firestoreChanges(changes), SetOptions.merge()).await()
+        }
+        draws = draws.map { draw ->
+            if (draw.id == id) drawFromMap(id, mergeChanges(draw.toFirestore(), changes)) ?: draw else draw
+        }
+    }
+
+    /** Convenience: merges every non-null field of [draw]. */
+    suspend fun updateDraw(draw: Draw) {
+        updateDraw(draw.id, draw.toPublicFirestore())
+    }
+
+    suspend fun deleteDraw(id: String) {
+        requireAdmin()
+        guarded("No se pudo eliminar el sorteo.") {
+            db.runBatch { batch ->
+                batch.delete(db.collection("draws").document(id))
+                batch.delete(db.collection("drawAdminSettings").document(id))
+            }.await()
+        }
+        draws = draws.filterNot { it.id == id }
+    }
+
+    /** Port of ExcessSettingsSection.save (null stores `excessThreshold: null`, like the web). */
+    suspend fun updateExcessThreshold(drawId: String, threshold: Double?) {
+        requireAdmin()
+        if (threshold != null && (!threshold.isFinite() || threshold < 0)) {
+            throw StoreException("Introduce una cantidad válida mayor o igual a cero.")
+        }
+        if (auth.currentUser == null) throw StoreException("Inicia sesión para guardar.")
+        val value: Any? = threshold?.let(::firestoreNumber)
+        guarded("No se pudo guardar. Inténtalo de nuevo.") {
+            db.collection("drawAdminSettings").document(drawId).set(mapOf("excessThreshold" to value), SetOptions.merge()).await()
+        }
+    }
+
+    /** Port of StatsDrawCard.handleRegisterExcessBaseline: stores the current counts of [reportScope]. */
+    suspend fun registerExcessBaseline(drawId: String, reportScope: String, salesByNumber: Map<String, Double>) {
+        requireAdmin()
+        val draw = draws.firstOrNull { it.id == drawId } ?: throw StoreException("Sorteo no encontrado: $drawId")
+        val counts = salesByNumber.mapValues { (_, pieces) -> toFixed2(pieces) }
+        val baseline = (draw.excessBaseline ?: emptyMap()) + (reportScope to counts)
+        val value: Any = baseline.mapValues { (_, scopeCounts) -> scopeCounts.mapValues { (_, pieces) -> firestoreNumber(pieces) } }
+        guarded("No se pudo registrar el corte.") {
+            db.collection("drawAdminSettings").document(drawId).set(mapOf("excessBaseline" to value), SetOptions.merge()).await()
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Ticket actions
+    // ---------------------------------------------------------------------
+
+    /** Port of useStore.addTicket; returns the saved ticket (timestamp, totals, commission, sellerId...). */
+    suspend fun addTicket(ticket: Ticket): Ticket {
+        val user = requireActiveUser()
+        validateSaleGroups(ticket.drawIds, normalizeTicketDrawEntries(ticket))
+        requireOpenSaleDraws(ticket.drawIds, draws)
+        val finalTicket = prepareNewTicket(ticket.copy(commissionRateApplied = user.commission), user, user.id, ServerTime.now())
+        commitTicketWithSaleLimits(user.id, previous = null, next = finalTicket, ticketId = finalTicket.id, failedMessage = SALE_FAILED_MESSAGE)
+        tickets = (listOf(finalTicket) + tickets.filterNot { it.id == finalTicket.id }).sortedByDescending { it.timestamp }
+        return finalTicket
+    }
+
+    /**
+     * Port of useStore.updateTicket. Kotlin has no `Partial<Ticket>`: [ticket] is the existing ticket with the
+     * edited fields applied (drawEntries, drawIds, drawNames, customerName...). Only the draws in [editingDrawIds]
+     * (default: the store's [editingDrawIds], else `ticket.drawIds`) are replaced. Clears [editingDrawIds].
+     */
+    suspend fun updateTicket(id: String, ticket: Ticket, editingDrawIds: List<String>? = this.editingDrawIds): Ticket {
+        val user = requireActiveUser()
+        val existing = tickets.firstOrNull { it.id == id } ?: throw StoreException("Ticket no encontrado: $id")
+        if (user.role != UserRole.CEO && existing.userId != user.id) throw StoreException("No puedes modificar tickets de otro vendedor.")
+        val merged = ticket.copy(id = id)
+        val requested = editingDrawIds ?: merged.drawIds
+        validateSaleGroups(requested, normalizeTicketDrawEntries(merged))
+        requireOpenSaleDraws((existing.drawIds + requested).distinct(), draws)
+        val fallbackRate = currentUser?.commission ?: settings.commissionRate
+        val finalTicket = prepareUpdatedTicket(existing, merged, requested, draws.associateBy { it.id }, settings, fallbackRate)
+        commitTicketWithSaleLimits(
+            existing.userId ?: user.id,
+            previous = existing,
+            next = finalTicket,
+            ticketId = id,
+            failedMessage = "No se pudo actualizar el ticket. Por favor, intente de nuevo.",
+        )
+        tickets = tickets.map { if (it.id == id) finalTicket else it }
+        this.editingDrawIds = null
+        return tickets.firstOrNull { it.id == id } ?: finalTicket
+    }
+
+    /**
+     * Port of useStore.deleteTicket: removes the plays of [drawIds] (all draws when null). The document is deleted
+     * when no draw remains, otherwise it is overwritten with the remaining draws.
+     */
+    suspend fun deleteTicket(id: String, drawIds: List<String>? = null): DeleteTicketResult {
+        val user = requireActiveUser()
+        val ticket = tickets.firstOrNull { it.id == id } ?: return DeleteTicketResult(false, emptyList(), emptyList())
+        if (user.role != UserRole.CEO && ticket.userId != user.id) throw StoreException("No puedes eliminar tickets de otro vendedor.")
+        requireOpenSaleDraws(drawIds ?: ticket.drawIds.ifEmpty { listOfNotNull(ticket.drawId) }, draws)
+        val fallbackRate = currentUser?.commission ?: settings.commissionRate
+        val removal = prepareTicketDrawRemoval(ticket, drawIds, draws.associateBy { it.id }, settings, fallbackRate)
+        commitTicketWithSaleLimits(
+            ticket.userId ?: user.id,
+            previous = ticket,
+            next = if (removal.deleted) null else removal.ticket,
+            ticketId = id,
+            failedMessage = "No se pudo eliminar el ticket. Intenta de nuevo.",
+        )
+        tickets = if (removal.deleted) tickets.filterNot { it.id == id } else tickets.map { if (it.id == id) removal.ticket else it }
+        if (!removal.deleted) recalculatePrizes(listOf(id))
+        return DeleteTicketResult(removal.deleted, removal.removedDrawIds, removal.preservedDrawIds)
+    }
+
+    // ---------------------------------------------------------------------
+    // Límites de venta de chance (piezas por sorteo y día comercial)
+    // ---------------------------------------------------------------------
+
+    /** Límites del dueño del ticket: su límite individual o el global por vendedor. */
+    private fun saleLimitsOf(ownerId: String): SaleLimits {
+        val user = currentUser
+        val profile = if (user?.id == ownerId) user else users.firstOrNull { it.id == ownerId }
+        return sellerSaleLimits(settings.saleLimits, profile?.saleLimits)
+    }
+
+    private val ticketsLoaded: Boolean get() = currentUser != null && ticketsLoadedFor == currentUser?.id
+
+    /** Uso general sin [excluded]: el Admin suma sus tickets en vivo; el vendedor usa la caché del contador. */
+    private fun sharedSaleUsage(drawId: String, businessDate: String, excluded: Ticket?): SaleUsage {
+        if (currentUser?.role == UserRole.CEO) {
+            return saleUsageFromTickets(tickets, drawId, businessDate, excludedTicketId = excluded?.id)
+        }
+        val counter = sharedSaleCounters[saleCounterId(drawId, businessDate)] ?: return SaleUsage()
+        return (counter - (excluded?.let { ticketSaleUsage(it, drawId) } ?: SaleUsage())).clampedAtZero()
+    }
+
+    private class DraftSaleContext(
+        val proposed: SaleUsage,
+        val previous: SaleUsage,
+        val sellerUsed: SaleUsage,
+        val sellerLimits: SaleLimits,
+        val sharedUsed: SaleUsage,
+        val sharedLimits: SaleLimits,
+    )
+
+    /** Null cuando no hay ningún límite activo para el dueño del borrador. */
+    private fun draftSaleContext(drawId: String, entries: List<Entry>, editing: Ticket?): DraftSaleContext? {
+        val user = currentUser ?: return null
+        val stored = editing?.let { ticket -> tickets.firstOrNull { it.id == ticket.id } ?: ticket }
+        val ownerId = stored?.userId ?: user.id
+        val sellerLimits = saleLimitsOf(ownerId)
+        val sharedLimits = settings.saleLimits.shared
+        if (!sellerLimits.isActive && !sharedLimits.isActive) return null
+        val businessDate = stored?.let { getBusinessDateForTimestamp(it.timestamp) } ?: getBusinessDate()
+        return DraftSaleContext(
+            proposed = saleUsageOf(entries),
+            previous = stored?.let { ticketSaleUsage(it, drawId) } ?: SaleUsage(),
+            sellerUsed = if (sellerLimits.isActive) {
+                saleUsageFromTickets(tickets, drawId, businessDate, ownerId, excludedTicketId = stored?.id)
+            } else {
+                SaleUsage()
+            },
+            sellerLimits = sellerLimits,
+            sharedUsed = if (sharedLimits.isActive) sharedSaleUsage(drawId, businessDate, stored) else SaleUsage(),
+            sharedLimits = sharedLimits,
+        )
+    }
+
+    /** Valida el borrador de Ventas sin leer Firestore; al guardar se vuelve a validar. */
+    fun checkDraftSaleLimits(drawId: String, entries: List<Entry>, editing: Ticket? = editingTicket): BetLimitValidation {
+        val context = draftSaleContext(drawId, entries, editing) ?: return BetLimitValidation(true)
+        if (context.sellerLimits.isActive && !ticketsLoaded) return BetLimitValidation(false, SALES_LOADING_MESSAGE)
+        return evaluateSaleLimits(
+            context.proposed,
+            context.previous,
+            context.sellerUsed,
+            context.sellerLimits,
+            context.sharedUsed,
+            context.sharedLimits,
+        )
+    }
+
+    /** Piezas que aún se pueden agregar a [number] en el borrador; null = sin límite o ventas cargando. */
+    fun remainingSalePieces(drawId: String, number: String, entries: List<Entry>, editing: Ticket? = editingTicket): Double? {
+        val context = draftSaleContext(drawId, entries, editing) ?: return null
+        if (context.sellerLimits.isActive && !ticketsLoaded) return null
+        return availableSalePieces(
+            number,
+            context.sellerUsed + context.proposed,
+            context.sellerLimits,
+            context.sharedUsed + context.proposed,
+            context.sharedLimits,
+        )
+    }
+
+    /** Refresca la caché del contador general del día (1 lectura; solo vendedores con límite general activo). */
+    suspend fun refreshSharedSaleCounter(drawId: String) {
+        val user = currentUser ?: return
+        if (user.role == UserRole.CEO || !settings.saleLimits.shared.isActive) return
+        val counterId = saleCounterId(drawId, getBusinessDate())
+        try {
+            val snapshot = db.collection(SALE_COUNTERS_COLLECTION).document(counterId).get().await()
+            if (currentUser?.id == user.id) sharedSaleCounters = sharedSaleCounters + (counterId to saleUsageFromCounter(snapshot.data))
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            Log.w(TAG, "No se pudo leer el contador de ventas $counterId", error)
+        }
+    }
+
+    /** Guarda gameSettings/general.saleLimits; con límite general activo reconstruye los contadores del día. */
+    suspend fun updateSaleLimits(limits: SaleLimitSettings) {
+        requireAdmin()
+        val businessDate = getBusinessDate()
+        val counters = if (limits.shared.isActive) {
+            if (!ticketsLoaded) throw StoreException(SALES_LOADING_MESSAGE)
+            val todayTickets = tickets.filter { getBusinessDateForTimestamp(it.timestamp) == businessDate }
+            (todayTickets.flatMap { ticket -> normalizeTicketDrawEntries(ticket).map { it.drawId } } + draws.map { it.id })
+                .distinct()
+                .take(BATCH_SIZE - 1)
+                .associateWith { drawId -> saleUsageFromTickets(todayTickets, drawId, businessDate) }
+        } else {
+            emptyMap()
+        }
+        guarded("No se pudieron guardar los límites de venta.") {
+            val batch = db.batch()
+            batch.set(
+                db.collection("gameSettings").document("general"),
+                mapOf("saleLimits" to limits.toFirestore()),
+                SetOptions.merge(),
+            )
+            counters.forEach { (drawId, usage) ->
+                batch.set(
+                    db.collection(SALE_COUNTERS_COLLECTION).document(saleCounterId(drawId, businessDate)),
+                    mapOf(
+                        "drawId" to drawId,
+                        "businessDate" to businessDate,
+                        "numbers" to usage.byNumber.mapValues { (_, pieces) -> firestoreNumber(pieces) },
+                    ),
+                )
+            }
+            batch.commit().await()
+        }
+        settings = settings.copy(saleLimits = limits)
+    }
+
+    private class TicketLimitCheck(val drawId: String, val businessDate: String, val proposed: SaleUsage, val previous: SaleUsage)
+
+    private class SharedLimitResult(val counters: Map<String, SaleUsage>, val failure: BetLimitValidation?)
+
+    /**
+     * Escribe [next] en tickets/[ticketId] (o borra el documento si es null). Si la operación suma piezas se validan
+     * los límites: los del vendedor con sus tickets en memoria (0 lecturas) y el general dentro de una transacción
+     * que lee el contador. Mientras el límite general está activo, `saleCounters` se actualiza en el mismo commit.
+     */
+    private suspend fun commitTicketWithSaleLimits(
+        ownerId: String,
+        previous: Ticket?,
+        next: Ticket?,
+        ticketId: String,
+        failedMessage: String,
+    ) {
+        val sellerLimits = saleLimitsOf(ownerId)
+        val sharedLimits = settings.saleLimits.shared
+        val checks = next?.let { ticket ->
+            val businessDate = getBusinessDateForTimestamp(ticket.timestamp)
+            val sameDayPrevious = previous?.takeIf { getBusinessDateForTimestamp(it.timestamp) == businessDate }
+            normalizeTicketDrawEntries(ticket).map { it.drawId }.distinct().map { drawId ->
+                TicketLimitCheck(
+                    drawId,
+                    businessDate,
+                    proposed = ticketSaleUsage(ticket, drawId),
+                    previous = sameDayPrevious?.let { ticketSaleUsage(it, drawId) } ?: SaleUsage(),
+                )
+            }.filter { it.proposed.increasesOver(it.previous) }
+        }.orEmpty()
+
+        if (sellerLimits.isActive && checks.isNotEmpty()) {
+            if (!ticketsLoaded) throw StoreException(SALES_LOADING_MESSAGE)
+            checks.forEach { check ->
+                val used = saleUsageFromTickets(tickets, check.drawId, check.businessDate, ownerId, excludedTicketId = ticketId)
+                val validation = evaluateSaleLimits(check.proposed, check.previous, used, sellerLimits, SaleUsage(), SaleLimits())
+                if (!validation.success) throw StoreException(validation.message ?: SALE_LIMIT_MESSAGE)
+            }
+        }
+        if (auth.currentUser == null) return
+
+        val ticketRef = db.collection("tickets").document(ticketId)
+        val ticketData = next?.let { nonNullValues(it.toFirestore()) }
+        val deltas = if (sharedLimits.isActive) saleCounterDeltas(previous, next) else emptyList()
+        val sharedChecks = if (sharedLimits.isActive) checks else emptyList()
+        val counterRef = { counterId: String -> db.collection(SALE_COUNTERS_COLLECTION).document(counterId) }
+
+        val readCounters: Map<String, SaleUsage> = guarded(failedMessage, SALE_DENIED_MESSAGE) {
+            if (sharedChecks.isEmpty()) {
+                val batch = db.batch()
+                if (ticketData == null) batch.delete(ticketRef) else batch.set(ticketRef, ticketData)
+                deltas.forEach { batch.set(counterRef(it.counterId), saleCounterIncrement(it), SetOptions.merge()) }
+                batch.commit().await()
+                emptyMap<String, SaleUsage>()
+            } else {
+                val result = db.runTransaction { transaction ->
+                    val counters = sharedChecks.map { saleCounterId(it.drawId, it.businessDate) }.distinct()
+                        .associateWith { counterId -> saleUsageFromCounter(transaction.get(counterRef(counterId)).data) }
+                    val failure = sharedChecks.firstNotNullOfOrNull { check ->
+                        val counter = counters[saleCounterId(check.drawId, check.businessDate)] ?: SaleUsage()
+                        val used = (counter - check.previous).clampedAtZero()
+                        evaluateSaleLimits(check.proposed, check.previous, SaleUsage(), SaleLimits(), used, sharedLimits)
+                            .takeUnless { it.success }
+                    }
+                    if (failure == null) {
+                        if (ticketData == null) transaction.delete(ticketRef) else transaction.set(ticketRef, ticketData)
+                        deltas.forEach { transaction.set(counterRef(it.counterId), saleCounterIncrement(it), SetOptions.merge()) }
+                    }
+                    SharedLimitResult(counters, failure)
+                }.await()
+                result.failure?.let { failure ->
+                    if (currentUser?.role != UserRole.CEO) sharedSaleCounters = sharedSaleCounters + result.counters
+                    throw StoreException(failure.message ?: SALE_LIMIT_MESSAGE)
+                }
+                result.counters
+            }
+        }
+
+        if (deltas.isNotEmpty() && currentUser?.role != UserRole.CEO) {
+            val cache = sharedSaleCounters.toMutableMap()
+            deltas.forEach { delta ->
+                val base = readCounters[delta.counterId] ?: cache[delta.counterId] ?: return@forEach
+                cache[delta.counterId] = (base + delta.usage).clampedAtZero()
+            }
+            sharedSaleCounters = cache
+        }
+    }
+
+    /** `set(merge)` que suma [delta] a `numbers.{NN}` con FieldValue.increment (funciona aunque el documento no exista). */
+    private fun saleCounterIncrement(delta: SaleCounterDelta): Map<String, Any> = mapOf(
+        "drawId" to delta.drawId,
+        "businessDate" to delta.businessDate,
+        "numbers" to delta.usage.byNumber.mapValues { (_, pieces) ->
+            if (pieces % 1.0 == 0.0) FieldValue.increment(pieces.toLong()) else FieldValue.increment(pieces)
+        },
+    )
+
+    /**
+     * Port of the `validateTicketBetLimits` Cloud Function, executed locally (no firebase-functions dependency):
+     * fixed limit [SERVER_BET_LIMIT] per draw/type/number summing the tickets of every user sold today.
+     * Totals come from a server query; when the rules deny it, the tickets loaded in the store are used.
+     */
+    suspend fun validateTicketBetLimits(bets: List<BetLimitRequest>, excludedTicketId: String? = null): BetLimitValidation {
+        if (auth.currentUser == null) throw StoreException("Debes iniciar sesión para validar la jugada.")
+        val businessDate = getBusinessDate()
+        val proposed = parseRequestedBets(bets)
+        if (proposed.isEmpty()) return BetLimitValidation(true)
+        if (proposed.size > BET_LIMIT_BATCH) {
+            throw StoreException("El ticket supera el máximo de combinaciones por operación.")
+        }
+        val drawIds = proposed.keys.map { it.substringBefore("|") }.distinct()
+        val totals = currentTicketBetTotals(drawIds, businessDate, excludedTicketId)
+        return evaluateBetLimits(proposed, totals)
+    }
+
+    /**
+     * Port of SalesPanel.validateDraftBetLimits: never throws; returns the message to show when the sale must be
+     * blocked. Only PALÉ / BILLETE plays are validated (CHANCE-only drafts are always allowed).
+     */
+    suspend fun validateDraftBetLimits(
+        entryMap: Map<String, List<Entry>>,
+        drawIds: List<String>,
+        excludedTicketId: String? = editingTicket?.id,
+    ): BetLimitValidation {
+        val requests = buildBetLimitRequests(entryMap, drawIds)
+        if (requests.isEmpty()) return BetLimitValidation(true)
+        return try {
+            val validation = validateTicketBetLimits(requests, excludedTicketId)
+            if (validation.success) validation
+            else BetLimitValidation(false, validation.message ?: "La combinación alcanzó el límite permitido para este sorteo.")
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            Log.e(TAG, "Error al validar el límite de la combinación", error)
+            BetLimitValidation(false, (error as? StoreException)?.message ?: "No se pudo verificar el límite. Intenta de nuevo.")
+        }
+    }
+
+    private suspend fun currentTicketBetTotals(
+        drawIds: List<String>,
+        businessDate: String,
+        excludedTicketId: String?,
+    ): Map<String, Double> {
+        val cutoff = LocalDateCutoff.startOf(businessDate)
+        return try {
+            val documents = coroutineScope {
+                drawIds.map { drawId ->
+                    async {
+                        val byDrawIds = db.collection("tickets")
+                            .whereArrayContains("drawIds", drawId)
+                            .whereGreaterThanOrEqualTo("timestamp", cutoff)
+                            .orderBy("timestamp", Query.Direction.DESCENDING)
+                            .get(Source.SERVER)
+                        val byLegacyDrawId = db.collection("tickets")
+                            .whereEqualTo("drawId", drawId)
+                            .whereGreaterThanOrEqualTo("timestamp", cutoff)
+                            .orderBy("timestamp", Query.Direction.DESCENDING)
+                            .get(Source.SERVER)
+                        byDrawIds.await().documents + byLegacyDrawId.await().documents
+                    }
+                }.awaitAll().flatten()
+            }
+            val unique = LinkedHashMap<String, Ticket>()
+            documents.forEach { document ->
+                if (document.id == excludedTicketId) return@forEach
+                ticketFromMap(document.id, document.data ?: emptyMap())?.let { unique[document.id] = it }
+            }
+            totalsFromTickets(unique.values, businessDate, cutoff)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: FirebaseFirestoreException) {
+            if (error.code != FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+                Log.e(TAG, "Bet limit query failed", error)
+                throw StoreException("No se pudo verificar el límite. Intenta de nuevo.", error)
+            }
+            Log.w(TAG, "Bet limit query denied; using loaded tickets", error)
+            totalsFromTickets(tickets.filter { it.id != excludedTicketId }, businessDate, cutoff)
+        }
+    }
+
+    /** Port of WinnersPage.handleTicketQr: looks up a scanned ticket (live or archived) on the server. */
+    suspend fun lookupScannedTicket(rawValue: String): ScannedTicket {
+        val ticketId = getTicketIdFromQr(rawValue)
+            ?: throw StoreException("El código QR no contiene un identificador de ticket válido.")
+        val user = currentUser ?: throw StoreException("Inicia sesión para consultar el ticket.")
+
+        val (live, archiveDocuments) = try {
+            coroutineScope {
+                val archiveCollection = db.collection("archiveRecords").whereEqualTo("ticketId", ticketId)
+                val archiveQuery = if (user.role == UserRole.CEO) archiveCollection else archiveCollection.whereEqualTo("userId", user.id)
+                val live = async {
+                    if (user.role == UserRole.CEO) {
+                        db.collection("tickets").document(ticketId).get(Source.SERVER).await()
+                            .takeIf { it.exists() }
+                    } else {
+                        db.collection("tickets").whereEqualTo("userId", user.id)
+                            .whereEqualTo("id", ticketId)
+                            .get(Source.SERVER).await().documents.firstOrNull()
+                    }?.let { DocumentData(it.id, it.data ?: emptyMap()) }
+                }
+                val archives = async { archiveQuery.get(Source.SERVER).await().documents }
+                live.await() to archives.await()
+            }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            Log.e(TAG, "Error al consultar el ticket escaneado", error)
+            if (error is FirebaseFirestoreException && error.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+                throw StoreException("No tienes permiso para consultar este ticket.", error)
+            }
+            throw StoreException("No se pudo validar el ticket. Comprueba tu conexión e intenta de nuevo.", error)
+        }
+
+        val archives = archiveDocuments.map { DocumentData(it.id, it.data ?: emptyMap()) }
+        if (live != null && user.role != UserRole.CEO && live.data["userId"] != user.id) {
+            throw StoreException("No tienes permiso para consultar este ticket.")
+        }
+        return resolveScannedTicket(ticketId, live, archives, getBusinessDate())
+    }
+
+    // ---------------------------------------------------------------------
+    // User actions
+    // ---------------------------------------------------------------------
+
+    /**
+     * Port of UsersSettingsSection.handleCreateUser: validates like the web, creates the Firebase Auth account
+     * with a temporary secondary FirebaseApp (so the CEO stays signed in) and writes users/{uid}.
+     * [commissionPercent] is the integer percentage typed by the user ("25").
+     */
+    suspend fun createUser(
+        name: String,
+        username: String,
+        password: String,
+        pin: String,
+        commissionPercent: String,
+        role: UserRole,
+    ): AppUser {
+        requireAdmin()
+        val normalized = normalizeUsername(username)
+        if (normalized == ADMIN_USERNAME || users.any { normalizeUsername(it.username) == normalized }) {
+            throw StoreException("El nombre de usuario ya existe.")
+        }
+        val email = try {
+            loginEmailForUsername(normalized, adminEmail)
+        } catch (error: IllegalArgumentException) {
+            throw StoreException(error.message ?: "Nombre de usuario inválido.", error)
+        }
+        if (pin.length != 4 || !DIGITS.matches(pin)) throw StoreException("El PIN debe contener exactamente 4 números.")
+        if (!DIGITS.matches(commissionPercent) || BigInteger(commissionPercent) > BigInteger.valueOf(100)) {
+            throw StoreException("La comisión debe ser un número entero entre 0 y 100.")
+        }
+        if (password.length < 6) throw StoreException("La contraseña debe tener al menos 6 caracteres.")
+
+        try {
+            val uid = createLoginAccount(email, password)
+            val newUser = AppUser(
+                id = uid,
+                name = name.trim(),
+                username = normalized,
+                email = email,
+                role = role,
+                status = "active",
+                commission = commissionPercent.toInt() / 100.0,
+                sellerId = generateSellerId(),
+                pin = pin,
+            )
+            val data = nonNullValues(newUser.toFirestore()) + ("createdAt" to Timestamp.now())
+            db.collection("users").document(uid).set(data).await()
+            return newUser.copy(createdAt = System.currentTimeMillis())
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            Log.e(TAG, "Error creating user", error)
+            throw StoreException(
+                when (error) {
+                    is FirebaseAuthUserCollisionException -> "Este nombre de usuario ya está registrado en el sistema de autenticación."
+                    is FirebaseFirestoreException -> firestoreErrorMessage(error, "Ocurrió un error desconocido al crear el usuario.")
+                    is FirebaseNetworkException -> NETWORK_ERROR_MESSAGE
+                    else -> error.message ?: "Ocurrió un error desconocido al crear el usuario."
+                },
+                error,
+            )
+        }
+    }
+
+    private suspend fun createLoginAccount(email: String, password: String): String {
+        val appName = "lottopro-user-provision-${System.currentTimeMillis()}"
+        val secondaryApp = FirebaseApp.initializeApp(appContext, FirebaseApp.getInstance().options, appName)
+        val secondaryAuth = FirebaseAuth.getInstance(secondaryApp)
+        try {
+            val result = secondaryAuth.createUserWithEmailAndPassword(email, password).await()
+            return result.user?.uid ?: throw IllegalStateException("No se pudo crear la cuenta de acceso.")
+        } finally {
+            runCatching { secondaryAuth.signOut() }
+            runCatching { secondaryApp.delete() }
+        }
+    }
+
+    /** Port of useStore.addUser: writes users/{id} with a generated sellerId when missing. */
+    suspend fun addUser(user: AppUser): AppUser {
+        requireAdmin()
+        val newUser = user.copy(sellerId = user.sellerId?.takeIf { it.isNotEmpty() } ?: generateSellerId())
+        users = users.filterNot { it.id == newUser.id } + newUser
+        if (auth.currentUser != null) {
+            guarded("No se pudo guardar el usuario.") {
+                db.collection("users").document(newUser.id).set(nonNullValues(newUser.toFirestore())).await()
+            }
+        }
+        return newUser
+    }
+
+    /**
+     * Port of useStore.updateUser: updateDoc users/{id} with [changes] (AppUser field names, e.g. name, pin,
+     * commission as a 0..1 fraction, role, status). A new commission is re-applied to every ticket, archive record
+     * and daily archive of the user. Deactivating yourself signs you out.
+     */
+    suspend fun updateUser(id: String, changes: Map<String, Any?>) {
+        val actor = requireActiveUser()
+        if (actor.role != UserRole.CEO && (id != actor.id || changes.keys.any { it !in setOf("name", "pin") })) {
+            throw StoreException("Solo puedes modificar tu nombre y PIN.")
+        }
+        val commission = (changes["commission"] as? Number)?.toDouble()
+        if (commission != null && (!commission.isFinite() || commission < 0 || commission > 1)) {
+            throw StoreException("La comisión debe ser un porcentaje entre 0 y 100.")
+        }
+        guarded("No se pudieron guardar los cambios.") {
+            db.collection("users").document(id).update(firestoreChanges(changes)).await()
+        }
+
+        users = users.map { user -> if (user.id == id) mergeUser(user, changes) else user }
+        val current = currentUser
+        if (current != null && current.id == id) {
+            val updated = mergeUser(current, changes)
+            if (changes["status"] == "inactive" && current.status == "active") {
+                scope.launch { forceLogout("Tu cuenta ha sido desactivada. Contacta al administrador.") }
+                currentUser = updated
+            } else {
+                applyCurrentUser(updated)
+            }
+        }
+
+        if (commission != null) {
+            try {
+                recalculateUserCommissions(id, commission)
+                tickets = tickets.map { ticket ->
+                    if (ticket.userId == id) {
+                        ticket.copy(commission = toFixed2(ticket.total * commission), commissionRateApplied = commission)
+                    } else {
+                        ticket
+                    }
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                Log.e(TAG, "Commission recalculation failed for user $id", error)
+                throw StoreException(
+                    "El perfil se guardó, pero no se pudieron recalcular todas las comisiones. Guarda nuevamente el mismo porcentaje para reintentar.",
+                    error,
+                )
+            }
+        }
+    }
+
+    /** Port of UsersSettingsSection.toggleUserStatus (updateDoc {status}). */
+    suspend fun toggleUserStatus(user: AppUser) {
+        requireAdmin()
+        val newStatus = if (user.status == "active") "inactive" else "active"
+        guarded("No se pudo cambiar el estado del usuario.") {
+            db.collection("users").document(user.id).update("status", newStatus).await()
+        }
+    }
+
+    /** Deletes users/{id} only; the Firebase Auth account remains (same as the web). */
+    suspend fun deleteUser(id: String) {
+        requireAdmin()
+        guarded("No se pudo eliminar el usuario.") {
+            db.collection("users").document(id).delete().await()
+        }
+        users = users.filterNot { it.id == id }
+    }
+
+    private fun mergeUser(user: AppUser, changes: Map<String, Any?>): AppUser =
+        appUserFromMap(user.id, mergeChanges(user.toFirestore(), changes)) ?: user
+
+    private suspend fun recalculateUserCommissions(userId: String, rate: Double) {
+        val (ticketDocs, recordDocs, archiveDocs) = coroutineScope {
+            val ticketsQuery = async { db.collection("tickets").whereEqualTo("userId", userId).get().await().documents }
+            val recordsQuery = async { db.collection("archiveRecords").whereEqualTo("userId", userId).get().await().documents }
+            val archivesQuery = async { db.collection("archivesDaily").whereEqualTo("userId", userId).get().await().documents }
+            Triple(ticketsQuery.await(), recordsQuery.await(), archivesQuery.await())
+        }
+        val rateValue = firestoreNumber(rate)
+
+        val writes = mutableListOf<Pair<DocumentReference, Map<String, Any>>>()
+        ticketDocs.forEach { ticketDoc ->
+            val total = asDouble(ticketDoc.get("total")) ?: 0.0
+            writes += ticketDoc.reference to mapOf(
+                "commission" to firestoreNumber(toFixed2(total * rate)),
+                "commissionRateApplied" to rateValue,
+            )
+        }
+
+        val commissionByDateAndDraw = HashMap<String, HashMap<String, Double>>()
+        recordDocs.forEach { recordDoc ->
+            val record: Map<String, Any?> = recordDoc.data ?: emptyMap()
+            val ticketSnapshot = asMap(record["ticketSnapshot"]) ?: emptyMap()
+            val drawEntries = asList(record["drawEntries"]) ?: emptyList<Any?>()
+            val date = record["businessDate"]?.toString().orEmpty()
+            val ticketCommission = toFixed2((asDouble(ticketSnapshot["total"]) ?: 0.0) * rate)
+            writes += recordDoc.reference to mapOf(
+                "ticketSnapshot.commission" to firestoreNumber(ticketCommission),
+                "ticketSnapshot.commissionRateApplied" to rateValue,
+            )
+            if (date.isEmpty()) return@forEach
+            val commissionsByDraw = commissionByDateAndDraw.getOrPut(date) { HashMap() }
+            drawEntries.forEach { item ->
+                val group = asMap(item) ?: return@forEach
+                val drawId = asString(group["drawId"])?.takeIf { it.isNotEmpty() } ?: return@forEach
+                val sales = asDouble(group["subtotal"])
+                    ?: (asList(group["entries"]) ?: emptyList<Any?>()).sumOf { entry -> asDouble(asMap(entry)?.get("amount")) ?: 0.0 }
+                commissionsByDraw[drawId] = (commissionsByDraw[drawId] ?: 0.0) + toFixed2(sales * rate)
+            }
+        }
+        commitUpdates(writes)
+
+        val archiveWrites = archiveDocs.mapNotNull { archiveDoc ->
+            val archive: Map<String, Any?> = archiveDoc.data ?: emptyMap()
+            val commissionsByDraw = commissionByDateAndDraw[archive["businessDate"]?.toString().orEmpty()] ?: return@mapNotNull null
+            val drawsList: List<Any?> = asList(archive["draws"])?.map { item ->
+                val draw = asMap(item) ?: return@map item
+                val drawId = asString(draw["drawId"])?.takeIf { it.isNotEmpty() } ?: asString(draw["id"])?.takeIf { it.isNotEmpty() }
+                val drawCommission = drawId?.let { commissionsByDraw[it] }
+                if (drawCommission == null) draw else draw + ("totalCommission" to firestoreNumber(toFixed2(drawCommission)))
+            } ?: emptyList()
+            val totalCommission = toFixed2(drawsList.sumOf { asDouble(asMap(it)?.get("totalCommission")) ?: 0.0 })
+            val totals = asMap(archive["totals"]) ?: emptyMap()
+            val totalSales = asDouble(totals["totalSales"]) ?: 0.0
+            val totalPrizes = asDouble(totals["totalPrizes"]) ?: 0.0
+            val newTotals = totals + mapOf(
+                "totalCommission" to firestoreNumber(totalCommission),
+                "totalUtility" to firestoreNumber(toFixed2(totalSales - totalCommission - totalPrizes)),
+            )
+            archiveDoc.reference to mapOf<String, Any>("draws" to drawsList, "totals" to newTotals)
+        }
+        commitUpdates(archiveWrites)
+    }
+
+    private suspend fun commitUpdates(writes: List<Pair<DocumentReference, Map<String, Any>>>) {
+        writes.chunked(BATCH_SIZE).forEach { chunk ->
+            val batch = db.batch()
+            chunk.forEach { (ref, data) -> batch.update(ref, data) }
+            batch.commit().await()
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Settings / results / maintenance
+    // ---------------------------------------------------------------------
+
+    /** Writes every section: gameSettings/pale, gameSettings/billete and gameSettings/general (merge). */
+    suspend fun updateSettings(newSettings: AppSettings) {
+        updateSettings(
+            pricePerTime = newSettings.pricePerTime,
+            chancePrices = newSettings.chancePrices,
+            commissionRate = newSettings.commissionRate,
+            pale = newSettings.pale,
+            billete = newSettings.billete,
+        )
+    }
+
+    /** Port of useStore.updateSettings(Partial<AppSettings>): only the non-null sections are written. */
+    suspend fun updateSettings(
+        pricePerTime: Double? = null,
+        chancePrices: List<ChancePrice>? = null,
+        commissionRate: Double? = null,
+        pale: PaleSettings? = null,
+        billete: BilleteSettings? = null,
+    ) {
+        requireAdmin()
+        settings = settings.copy(
+            pricePerTime = pricePerTime ?: settings.pricePerTime,
+            chancePrices = chancePrices ?: settings.chancePrices,
+            commissionRate = commissionRate ?: settings.commissionRate,
+            pale = pale ?: settings.pale,
+            billete = billete ?: settings.billete,
+        )
+        if (auth.currentUser == null) return
+        val general = buildMap<String, Any> {
+            pricePerTime?.let { put("pricePerTime", firestoreNumber(it)) }
+            chancePrices?.let { prices -> put("chancePrices", prices.map { nonNullValues(it.toFirestore()) }) }
+            commissionRate?.let { put("commissionRate", firestoreNumber(it)) }
+        }
+        guarded("No se pudo guardar la configuración.") {
+            val settingsRef = db.collection("gameSettings")
+            val tasks = mutableListOf<Task<Void>>()
+            pale?.let { tasks += settingsRef.document("pale").set(nonNullValues(it.toFirestore())) }
+            billete?.let { tasks += settingsRef.document("billete").set(nonNullValues(it.toFirestore())) }
+            if (general.isNotEmpty()) tasks += settingsRef.document("general").set(general, SetOptions.merge())
+            tasks.forEach { it.await() }
+        }
+    }
+
+    /** Port of useStore.setResults (CEO only); also rewrites the affected tickets with their new prizes. */
+    suspend fun setResults(drawId: String, results: List<String>) {
+        requireAdmin()
+        val draw = draws.firstOrNull { it.id == drawId } ?: throw StoreException("Sorteo no encontrado: $drawId")
+
+        val updated = draw.copy(results = results, resultsEnteredAt = ServerTime.now())
+        guarded("No se pudieron guardar los resultados.") {
+            db.collection("draws").document(drawId).set(nonNullValues(updated.toPublicFirestore()), SetOptions.merge()).await()
+        }
+        draws = draws.map { if (it.id == drawId) updated else it }
+        recalculatePrizes()
+        guarded("Los resultados se guardaron, pero no se pudieron actualizar los tickets.") { writeAffectedTickets(drawId) }
+    }
+
+    /** Port of useStore.removeResults (CEO only). */
+    suspend fun removeResults(drawId: String) {
+        requireAdmin()
+        val draw = draws.firstOrNull { it.id == drawId } ?: throw StoreException("Sorteo no encontrado: $drawId")
+
+        val cleared = draw.copy(results = null, resultsEnteredAt = null)
+        val payload = nonNullValues(cleared.toPublicFirestore()) +
+            mapOf("results" to FieldValue.delete(), "resultsEnteredAt" to FieldValue.delete())
+        guarded("No se pudieron eliminar los resultados.") {
+            db.collection("draws").document(drawId).set(payload, SetOptions.merge()).await()
+        }
+        draws = draws.map { if (it.id == drawId) cleared else it }
+        recalculatePrizes()
+        guarded("Los resultados se eliminaron, pero no se pudieron actualizar los tickets.") { writeAffectedTickets(drawId) }
+    }
+
+    private suspend fun writeAffectedTickets(drawId: String) {
+        val affected = tickets.filter { drawId in it.drawIds }
+        commitUpdates(affected.map { db.collection("tickets").document(it.id) to nonNullValues(it.toFirestore()) })
+    }
+
+    /**
+     * Port of useStore.resetSalesData: deletes every ticket, betsControl, archivesDaily (+ `draws` subcollection),
+     * archiveRecords and archives document and clears the results of every draw.
+     */
+    suspend fun resetSalesData() {
+        requireAdmin()
+        guarded("No se pudieron reiniciar los datos de ventas.") {
+            coroutineScope {
+                val pending = mutableListOf<Task<Void>>()
+                val ticketDocs = db.collection("tickets").get().await().documents
+                pending += deleteInBatches(ticketDocs.map { it.reference })
+
+                val clearResults = mapOf<String, Any>("results" to FieldValue.delete(), "resultsEnteredAt" to FieldValue.delete())
+                draws.forEach { draw -> pending += db.collection("draws").document(draw.id).update(clearResults) }
+
+                val betControlDocs = db.collection("betsControl").get().await().documents
+                pending += deleteInBatches(betControlDocs.map { it.reference })
+
+                val saleCounterDocs = db.collection(SALE_COUNTERS_COLLECTION).get().await().documents
+                pending += deleteInBatches(saleCounterDocs.map { it.reference })
+
+                val dailyQuery = async { db.collection("archivesDaily").get().await().documents }
+                val recordsQuery = async { db.collection("archiveRecords").get().await().documents }
+                val legacyQuery = async { db.collection("archives").get().await().documents }
+                val dailyDocs = dailyQuery.await()
+                val recordDocs = recordsQuery.await()
+                val legacyDocs = legacyQuery.await()
+                val legacyDrawDocs = dailyDocs.map { archiveDoc ->
+                    async { archiveDoc.reference.collection("draws").get().await().documents }
+                }.awaitAll().flatten()
+                val archiveRefs = dailyDocs.map { it.reference } + recordDocs.map { it.reference } +
+                    legacyDocs.map { it.reference } + legacyDrawDocs.map { it.reference }
+                pending += deleteInBatches(archiveRefs)
+
+                pending.forEach { it.await() }
+            }
+        }
+        tickets = emptyList()
+        sharedSaleCounters = emptyMap()
+        draws = draws.map { it.copy(results = null, resultsEnteredAt = null) }
+    }
+
+    private fun deleteInBatches(refs: List<DocumentReference>): List<Task<Void>> =
+        refs.chunked(BATCH_SIZE).map { chunk ->
+            val batch = db.batch()
+            chunk.forEach { batch.delete(it) }
+            batch.commit()
+        }
+
+    // ---------------------------------------------------------------------
+    // Helpers
+    // ---------------------------------------------------------------------
+
+    private suspend fun <T> guarded(
+        fallback: String,
+        deniedMessage: String = PERMISSION_DENIED_MESSAGE,
+        block: suspend () -> T,
+    ): T = try {
+        block()
+    } catch (error: CancellationException) {
+        throw error
+    } catch (error: StoreException) {
+        throw error
+    } catch (error: Exception) {
+        Log.e(TAG, fallback, error)
+        throw StoreException(firestoreErrorMessage(error, fallback, deniedMessage), error)
+    }
+
+    private fun firestoreErrorMessage(
+        error: Exception,
+        fallback: String,
+        deniedMessage: String = PERMISSION_DENIED_MESSAGE,
+    ): String = when {
+        error is FirebaseFirestoreException && error.code == FirebaseFirestoreException.Code.PERMISSION_DENIED -> deniedMessage
+        error is FirebaseFirestoreException && error.code == FirebaseFirestoreException.Code.UNAVAILABLE -> NETWORK_ERROR_MESSAGE
+        error is FirebaseNetworkException -> NETWORK_ERROR_MESSAGE
+        else -> fallback
+    }
+
+    private fun nonNullValues(map: Map<String, Any?>): Map<String, Any> = buildMap {
+        map.forEach { (key, value) -> if (value != null) put(key, value) }
+    }
+
+    private fun firestoreChanges(changes: Map<String, Any?>): Map<String, Any> = buildMap {
+        changes.forEach { (key, value) -> firestoreValue(value)?.let { put(key, it) } }
+    }
+
+    private fun mergeChanges(base: Map<String, Any?>, changes: Map<String, Any?>): Map<String, Any?> {
+        val merged = base.toMutableMap()
+        val deleteMarker = FieldValue.delete()
+        changes.forEach { (key, value) ->
+            when {
+                value == null -> Unit
+                value == deleteMarker -> merged.remove(key)
+                value is FieldValue -> Unit
+                else -> merged[key] = firestoreValue(value)
+            }
+        }
+        return merged
+    }
+
+    private fun saveCachedUser(user: AppUser?) {
+        val editor = prefs.edit()
+        if (user == null) {
+            editor.remove(KEY_CACHED_USER)
+        } else {
+            val json = JSONObject().apply {
+                put("id", user.id)
+                put("name", user.name)
+                put("username", user.username)
+                user.email?.let { put("email", it) }
+                put("role", user.role.wire)
+                put("status", user.status)
+                put("commission", user.commission)
+                user.sellerId?.let { put("sellerId", it) }
+                user.saleLimits?.perNumber?.let { put("saleLimitPerNumber", it) }
+                user.saleLimits?.total?.let { put("saleLimitTotal", it) }
+            }
+            editor.putString(KEY_CACHED_USER, json.toString())
+        }
+        editor.apply()
+    }
+
+    private fun loadCachedUser(): AppUser? {
+        val raw = prefs.getString(KEY_CACHED_USER, null) ?: return null
+        return runCatching {
+            val json = JSONObject(raw)
+            val role = normalizeUserRole(json.optString("role"))
+            if (role == null || json.optString("status") != "active") {
+                null
+            } else {
+                AppUser(
+                    id = json.getString("id"),
+                    name = json.getString("name"),
+                    username = json.getString("username"),
+                    email = if (json.has("email")) json.getString("email") else null,
+                    role = role,
+                    status = "active",
+                    commission = json.optDouble("commission", 0.2),
+                    sellerId = if (json.has("sellerId")) json.getString("sellerId") else null,
+                    saleLimits = UserSaleLimits(
+                        perNumber = if (json.has("saleLimitPerNumber")) json.getDouble("saleLimitPerNumber") else null,
+                        total = if (json.has("saleLimitTotal")) json.getDouble("saleLimitTotal") else null,
+                    ).takeUnless { it.isEmpty },
+                )
+            }
+        }.getOrNull()
+    }
+
+    private object LocalDateCutoff {
+        fun startOf(businessDate: String): Long =
+            java.time.LocalDate.parse(businessDate).atTime(7, 0).toInstant(java.time.ZoneOffset.UTC).toEpochMilli()
+    }
+
+    companion object {
+        private const val TAG = "BalotasPa"
+        private const val PREFS_NAME = "balotaspa_store"
+        private const val KEY_REMEMBERED_USERNAME = "lottopro_remembered_email"
+        private const val KEY_CACHED_USER = "lottopro-cached-user"
+        private const val KEY_NEXT_SEQUENCE = "lottopro-next-ticket-sequence"
+        private const val KEY_LAST_DRAW = "lottopro-last-selected-draw"
+        private const val KEY_CURRENT_PAGE = "lottopro-current-page"
+        private const val KEY_WELCOME_PREFIX = "lottopro-welcome-v3-"
+        private const val WELCOME_DURATION_MS = 5_000L
+        private const val CONNECTION_CHECK_THROTTLE_MS = 30_000L
+        private const val CONNECTION_ATTEMPTS = 3
+        private const val CONNECTION_RETRY_DELAY_MS = 2_000L
+        private const val OFFLINE_RETRY_MS = 8_000L
+        private const val SOFT_REFRESH_WAIT_MS = 600L
+        private const val BATCH_SIZE = 450
+        private const val SALE_FAILED_MESSAGE = "La venta no pudo ser registrada. Por favor, intente de nuevo."
+        private const val PERMISSION_DENIED_MESSAGE = "No tienes permiso para realizar esta acción."
+        private const val SALE_DENIED_MESSAGE = "El servidor rechazó la operación: el sorteo ya cerró o tu cuenta no está activa."
+        private const val SALE_LIMIT_MESSAGE = "Se alcanzó el límite de ventas de este sorteo."
+        private const val SALES_LOADING_MESSAGE = "Cargando las ventas del día. Intenta de nuevo en unos segundos."
+        private const val NETWORK_ERROR_MESSAGE = "No se pudo conectar con el servidor. Comprueba tu conexión e intenta de nuevo."
+        private val DIGITS = Regex("^\\d+$")
+    }
+}

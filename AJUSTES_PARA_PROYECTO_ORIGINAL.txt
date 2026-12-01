@@ -1,0 +1,140 @@
+AJUSTES PARA APLICAR AL PROYECTO ORIGINAL
+==========================================
+(Todo igual que en LottoProSystemClient1, EXCEPTO el limite por combinacion: en el original es 5, no 3)
+
+------------------------------------------------------------
+A. AJUSTES A COPIAR
+------------------------------------------------------------
+
+1. firestore.rules
+   Reemplazar todo el contenido por:
+
+   rules_version = '2';
+   service cloud.firestore {
+     match /databases/{database}/documents {
+       match /{document=**} { allow read, write: if request.auth != null; }
+     }
+   }
+
+2. firebase.json
+   En el bloque "firestore" agregar:  "indexes": "firestore.indexes.json"
+
+3. firestore.indexes.json
+   Para la coleccion "tickets" asegurar estos indices:
+   - userId (ascendente) + timestamp (descendente)
+   - drawIds (array-contains) + timestamp (descendente)
+
+4. src/components/AuthProvider.tsx
+   Consulta de tickets:
+   - Usuarios que NO son CEO: where userId == uid, where timestamp >= inicio del dia de negocio,
+     orderBy timestamp desc.
+   - CEO: where timestamp >= inicio del dia.
+   Luego filtrar en el cliente con getBusinessDate.
+   (Esto arreglo que a los vendedores no les aparecieran sus ventas al reingresar.)
+
+5. src/store/useStore.ts
+   - Quitar imports de: saveTicketWithBetLimits, getDrawStatus, hasDrawClosedByTime,
+     SaleBlockedError, ensureServerTime.
+   - addTicket, updateTicket y deleteTicket escriben directo en Firestore
+     (setDoc / deleteDoc sobre "tickets"). Sin verificar hora del servidor, sorteo cerrado
+     ni dueno del ticket.
+
+6. src/utils/serverTime.ts
+   - Eliminar ensureServerTime y lastSuccessfulSyncAt.
+   - Se conservan: SaleBlockedError, getServerNow, syncServerTime, startServerTimeSync.
+
+7. src/main.tsx y public/sw.js
+   Eliminar la recarga automatica: chequeo de version cada 60 s, chequeo al volver a primer
+   plano, reload en "controllerchange", y skipWaiting / clients.claim.
+
+8. src/services/betService.ts
+   - Dejar solo validateTicketBetLimits (eliminar saveTicketWithBetLimits).
+   - Agregar:
+       export function warmUpBetValidation(): void {
+         validateTicketBetLimits([]).catch(() => undefined);
+       }
+
+9. src/components/SalesPanel.tsx
+   a) handleGenerateTicket: quitar validaciones de sorteo cerrado, Pale invalido y SaleBlockedError.
+   b) Importar el tipo Draw desde '../store/useStore' y agregar:
+
+      const entryFitsDraw = (entry: Entry, draw?: Draw): boolean => {
+        if (!draw) return false;
+        if (entry.type === 'PALÉ') return !!draw.allowedSpecialBets.pale;
+        if (entry.type === 'BILLETE') return draw.drawType !== 'special' && draw.digitsMode === 4 && !!draw.allowedSpecialBets.billete;
+        if (entry.type === 'BILLETE_ESPECIAL') return draw.drawType === 'special' && !!draw.allowedSpecialBets.billeteExtra;
+        return true;
+      };
+
+      const entriesFitDraws = (entryMap: Record<string, Entry[]>, drawIds: string[]): boolean =>
+        drawIds.every((drawId) => {
+          const draw = draws.find((item) => item.id === drawId);
+          return (entryMap[drawId] || []).every((entry) => entryFitsDraw(entry, draw));
+        });
+
+   c) En handleConfirmReuse (antes de validateDraftBetLimits):
+        if (!entriesFitDraws(nextEntryMap, drawIds)) {
+          alert('Esa jugada no se puede copiar a sorteos que no tengan las características necesarias (los Billetes solo aplican a sorteos de 4 cifras).');
+          return;
+        }
+   d) En handleQuickPaste (al inicio, despues de obtener targetDrawIds):
+        const pasted = targetDrawIds.reduce<Record<string, Entry[]>>((acc, drawId) => ({ ...acc, [drawId]: newEntries }), {});
+        if (!entriesFitDraws(pasted, targetDrawIds)) { alert('<mismo mensaje>'); return; }
+   e) Estado nuevo:  const [isValidatingBet, setIsValidatingBet] = useState(false);
+      En validateDraftBetLimits: setIsValidatingBet(true) antes del try (despues de
+      "if (amounts.size === 0) return true;") y setIsValidatingBet(false) en un bloque finally.
+   f) Overlay al inicio del return (antes de <PullToRefresh>):
+
+      {isValidatingBet && (
+        <div className="fixed inset-0 z-[200] flex items-center justify-center bg-black/40">
+          <div className="flex flex-col items-center gap-3 rounded-2xl bg-[#0B1220]/90 px-6 py-5 border border-white/10">
+            <div className="h-10 w-10 animate-spin rounded-full border-4 border-slate-600 border-t-slate-300" />
+            <span className="text-xs font-bold text-slate-300">Validando combinación...</span>
+          </div>
+        </div>
+      )}
+
+   g) Precalentamiento (importar warmUpBetValidation de betService):
+      useEffect(() => {
+        warmUpBetValidation();
+        const onVisible = () => { if (document.visibilityState === 'visible') warmUpBetValidation(); };
+        document.addEventListener('visibilitychange', onVisible);
+        return () => document.removeEventListener('visibilitychange', onVisible);
+      }, []);
+
+10. functions/index.js
+   - Agregar getCurrentTicketBetTotals(db, drawIds, businessDate): consulta tickets del dia por
+     drawIds array-contains y por drawId (legado), ambos con timestamp >= inicio del dia
+     ordenados por timestamp desc; suma montos por clave "drawId|tipo|numero".
+   - validateTicketBetLimits SIN transaccion:
+       * calcula total actual descontando el ticket que se edita (excludedTicketId)
+       * no lee gameSettings, solo los totales del dia
+       * bloquea si  actual >= limite  O  actual + solicitado > limite
+       * mensaje: "La combinación X alcanzó el límite permitido de $N en este sorteo."
+   - limitForBet() devuelve un valor fijo (ver seccion B).
+   - saveTicketWithBetLimits queda como set/delete simple (el cliente ya no lo usa).
+
+------------------------------------------------------------
+B. DIFERENCIA CON ESTE PROYECTO: LIMITE = 5
+------------------------------------------------------------
+
+En functions/index.js:
+
+   function limitForBet() { return 5; }
+
+y la llamada:   const limit = limitForBet(type);
+(Aplica igual a Pale y Billete; es por combinacion y por sorteo, sumando todos los usuarios.)
+
+------------------------------------------------------------
+C. DESPLIEGUE
+------------------------------------------------------------
+
+1. npm run build
+2. firebase deploy --only "firestore,hosting,functions"
+3. APK: npx cap sync android  y luego, dentro de android/:  gradlew assembleDebug
+   (APK en android/app/build/outputs/apk/debug/app-debug.apk)
+
+Tras desplegar, cada dispositivo debe cerrar y volver a abrir la app para recibir la version nueva.
+
+NOTA DE SEGURIDAD: con reglas abiertas, cualquier usuario con sesion puede leer/escribir todo.
+Los limites no se imponen en el servidor, solo los aplica la app.
