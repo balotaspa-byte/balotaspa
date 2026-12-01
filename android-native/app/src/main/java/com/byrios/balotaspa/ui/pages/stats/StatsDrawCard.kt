@@ -57,8 +57,6 @@ import com.byrios.balotaspa.core.GameType
 import com.byrios.balotaspa.core.PlayKind
 import com.byrios.balotaspa.core.Ticket
 import com.byrios.balotaspa.core.UserRole
-import com.byrios.balotaspa.core.calculateExcess
-import com.byrios.balotaspa.core.effectiveExcessThreshold
 import com.byrios.balotaspa.core.formatAMPM
 import com.byrios.balotaspa.core.formatCurrency
 import com.byrios.balotaspa.core.formatExcessText
@@ -123,7 +121,7 @@ internal fun StatsDrawCard(
     var isExpanded by rememberSaveable(draw.id) { mutableStateOf(false) }
     var selectedCombination by remember { mutableStateOf<StatsCombination?>(null) }
     var viewMode by rememberSaveable(draw.id) { mutableStateOf("grid") }
-    var selectedReportFilter by rememberSaveable(draw.id) { mutableStateOf("global") }
+    var reportFilter by rememberSaveable(draw.id) { mutableStateOf("global") }
     var selectedNumber by remember { mutableStateOf<String?>(null) }
     var isSharing by remember { mutableStateOf(false) }
     var isRegisteringExcess by remember { mutableStateOf(false) }
@@ -131,10 +129,8 @@ internal fun StatsDrawCard(
 
     val settings = store.settings
     val role = store.currentUser?.role
-    val excessThreshold = effectiveExcessThreshold(reportScope.ownerThreshold, draw.excessThreshold)
-    val canViewExcess = role == UserRole.CEO || reportScope.ownerThreshold != null
+    val excessThreshold = reportScope.thresholdFor(draw)
     val canRegisterBaseline = role == UserRole.CEO && reportScope.baselineKey != null
-    val reportFilter = if (selectedReportFilter == "excess" && !canViewExcess) "global" else selectedReportFilter
     val canShareReport = role == UserRole.CEO || role == UserRole.VENDEDOR
 
     // La pestaña Excedentes y los cortes parten siempre de las ventas completas.
@@ -147,11 +143,7 @@ internal fun StatsDrawCard(
     val isExcess = reportFilter == "excess"
     val showsChances = reportFilter == "global" || reportFilter == "chance" || isExcess
     val visibleChanceGrid: Map<String, Double> = if (isExcess) {
-        calculateExcess(
-            grossStats.salesByNumber,
-            excessThreshold,
-            reportScope.baselineKey?.let { draw.excessBaseline?.get(it) },
-        )
+        reportScope.excessByNumber(draw, grossStats.salesByNumber)
     } else stats.salesByNumber
     val visibleChanceRows: List<ExcessRow> = when {
         isExcess -> statsSortRows(visibleChanceGrid.map { (number, pieces) -> ExcessRow(number, pieces) })
@@ -191,7 +183,7 @@ internal fun StatsDrawCard(
                     drawName = draw.name,
                     drawTime = drawTimeLabel,
                     date = date,
-                    totalSold = "$${formatCurrency(filteredTotalSold)}",
+                    totalSold = if (isExcess) "${reportPieces(visibleChanceGrid.values.sum())} pz" else "$${formatCurrency(filteredTotalSold)}",
                     category = selectedFilterLabel,
                     isExcess = isExcess,
                     chances = visibleChanceRows
@@ -439,10 +431,10 @@ internal fun StatsDrawCard(
                 StatsResultsHeader(draw.results)
 
                 // View mode + share buttons
-                Row(
+                FlowRow(
                     Modifier.fillMaxWidth().padding(bottom = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     val toggleShape = RoundedCornerShape(8.dp)
                     Row(
@@ -494,7 +486,7 @@ internal fun StatsDrawCard(
                 }
 
                 // Report filters
-                val filters = statsReportFilterOptions.filter { it.id != "excess" || canViewExcess }
+                val filters = statsReportFilterOptions
                 val filterShape = RoundedCornerShape(8.dp)
                 BoxWithConstraints(
                     Modifier
@@ -518,7 +510,7 @@ internal fun StatsDrawCard(
                                     .height(28.dp)
                                     .clip(RoundedCornerShape(6.dp))
                                     .background(if (active) Color.White else Color.Transparent)
-                                    .clickable(interactionSource = null, indication = null) { selectedReportFilter = option.id }
+                                    .clickable(interactionSource = null, indication = null) { reportFilter = option.id }
                                     .padding(horizontal = 8.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
@@ -534,7 +526,8 @@ internal fun StatsDrawCard(
                 }
 
                 val scopeNotice = when {
-                    excessThreshold == null && isExcess -> "No hay umbral de excedente para este reporte."
+                    excessThreshold == null && isExcess -> "No hay un umbral configurado para calcular excedentes."
+                    isExcess && visibleChanceRows.isEmpty() -> "Sin excedentes para este sorteo."
                     excessThreshold == null && withoutExcess -> "No hay umbral de excedente: se muestran todas las ventas."
                     excessThreshold != null && withoutExcess && !isExcess ->
                         "Sin excedentes: cada número cuenta hasta ${reportPieces(excessThreshold)} pz."
@@ -588,7 +581,7 @@ internal fun StatsDrawCard(
                 if (viewMode == "list") {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         if (nothingToShare) {
-                            StatsEmptyText(if (isExcess) "Sin excedentes" else "Sin ventas")
+                            if (!isExcess) StatsEmptyText("Sin ventas")
                         }
                         visibleChanceRows.forEachIndexed { index, row ->
                             val rowShape = RoundedCornerShape(8.dp)

@@ -296,7 +296,7 @@ internal suspend fun createBestSellingPdf(context: Context, data: BestSellingRep
 
     val boxHeight = 62f
     page.rect(PDF_MARGIN, y - boxHeight, PDF_CONTENT_WIDTH, boxHeight, pdfRgb(0.09, 0.55, 0.29))
-    val labelText = "TOTAL VENDIDO"
+    val labelText = if (data.isExcess) "TOTAL EXCEDENTE" else "TOTAL VENDIDO"
     page.text(labelText, (PDF_PAGE_WIDTH - pdfWidth(labelText, pdfBold, 10f)) / 2, y - 20, 10f, pdfBold, pdfRgb(0.85, 1.0, 0.9))
     val totalText = pdfSafeText(data.totalSold)
     page.text(totalText, (PDF_PAGE_WIDTH - pdfWidth(totalText, pdfBold, 28f)) / 2, y - 50, 28f, pdfBold, android.graphics.Color.WHITE)
@@ -346,7 +346,7 @@ internal suspend fun createBestSellingImage(data: BestSellingReportData): Bitmap
     }
 
     canvas.drawRect(margin, 154f + noteShift, width - margin, 154f + noteShift + 116f, Paint().apply { color = imgColor("#16a34a") })
-    canvas.drawText("TOTAL VENDIDO", width / 2, 197f + noteShift, imgPaint(true, 20f, "#dcfce7", Paint.Align.CENTER))
+    canvas.drawText(if (data.isExcess) "TOTAL EXCEDENTE" else "TOTAL VENDIDO", width / 2, 197f + noteShift, imgPaint(true, 20f, "#dcfce7", Paint.Align.CENTER))
     canvas.drawText(data.totalSold, width / 2, 252f + noteShift, imgPaint(true, 48f, "#ffffff", Paint.Align.CENTER))
 
     val gridX = margin

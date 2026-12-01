@@ -1,8 +1,11 @@
 package com.byrios.balotaspa.ui.pages.stats
 
 import com.byrios.balotaspa.core.AppUser
+import com.byrios.balotaspa.core.Draw
 import com.byrios.balotaspa.core.Ticket
 import com.byrios.balotaspa.core.UserRole
+import com.byrios.balotaspa.core.calculateExcess
+import com.byrios.balotaspa.core.effectiveExcessThreshold
 import com.byrios.balotaspa.ui.SelectOption
 
 internal const val STATS_SCOPE_GLOBAL = "global"
@@ -26,6 +29,11 @@ internal data class StatsScope(
     val isGlobal: Boolean get() = id == STATS_SCOPE_GLOBAL
 
     fun includes(ticket: Ticket): Boolean = isGlobal || ticket.userId == userId
+
+    fun thresholdFor(draw: Draw): Double? = effectiveExcessThreshold(ownerThreshold, draw.excessThreshold)
+
+    fun excessByNumber(draw: Draw, salesByNumber: Map<String, Double>): Map<String, Double> =
+        calculateExcess(salesByNumber, thresholdFor(draw), baselineKey?.let { draw.excessBaseline?.get(it) })
 }
 
 /**

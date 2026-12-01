@@ -113,7 +113,6 @@ if ($Optional) {
 
 # Firebase Hosting (Spark) cannot host APK binaries. Keep only the manifest there.
 Get-ChildItem $manifestDir -Filter '*.apk' | Remove-Item -Force
-Get-ChildItem $apkDir -Filter '*.apk' | Remove-Item -Force
 $apkName = "BalotasPa-$versionCode.apk"
 $tag = "v$versionName"
 $apkUrl = "https://github.com/$repo/releases/download/$tag/$apkName"

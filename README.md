@@ -31,8 +31,13 @@ There are two native profiles: Admin (stored as `CEO`) and Vendedor (stored as
 they can sell and edit/delete their own open, current-day, single-draw tickets.
 They can update only their own name and PIN, not their role or commission.
 Draws, results and operational prices are readable for selling and calculating
-their prizes, but only Admin can change them. Private excess settings and sales
-baselines are stored in `drawAdminSettings`, not in seller-readable `draws`.
+their prizes, but only Admin can change them. In Reportes, expand a draw and
+select Excedentes to see or share excess by text, image or PDF. Sellers only
+count their own sales. Their individual threshold takes precedence over the
+draw default; without either, the tab stays visible but there is no excess.
+The default is read with the draw, without any extra seller queries. The first
+Admin session on 0.3.1 migrates existing defaults; sales baselines remain in
+the Admin-only `drawAdminSettings` collection.
 The account profile is verified with the server at login, and role/account
 changes clear previously loaded data.
 

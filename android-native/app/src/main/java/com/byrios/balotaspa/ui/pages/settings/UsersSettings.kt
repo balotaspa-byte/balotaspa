@@ -400,12 +400,12 @@ private fun UsersEditForm(
             SettingsInput(
                 state.excessThreshold,
                 { onChange(state.copy(excessThreshold = usersExcessDigits(it))) },
-                placeholder = "Sin excedente propio",
+                placeholder = "Usar umbral del sorteo",
                 keyboardType = KeyboardType.Decimal,
             )
         }
         Text(
-            "Lo que este usuario venda de un número por encima de esta cantidad es su excedente: lo ve y lo comparte desde Reportes. Vacío o 0 = sin excedente propio.",
+            "El usuario ve y comparte su excedente desde Reportes. Vacío o 0 = usar el umbral del sorteo.",
             style = webText(TwSize.xs, FontWeight.Normal, Tw.slate400),
         )
         if (error != null) {

@@ -398,7 +398,7 @@ class AppStore(context: Context) {
     }
 
     private fun withAdminDrawSettings(draw: Draw): Draw =
-        drawFromMap(draw.id, draw.toPublicFirestore() + adminDrawSettings[draw.id].orEmpty()) ?: draw
+        draw.copy(excessBaseline = adminDrawSettings[draw.id]?.let { drawFromMap(draw.id, it)?.excessBaseline })
 
     // ---------------------------------------------------------------------
     // Connectivity (App.tsx refreshConnectionState / checkConnectivity)
@@ -726,6 +726,11 @@ class AppStore(context: Context) {
                 }
                 adminDrawSettings = snapshot.documents.associate { it.id to (it.data ?: emptyMap()) }
                 draws = draws.map(::withAdminDrawSettings)
+                snapshot.documentChanges.forEach { change ->
+                    if (change.type != DocumentChange.Type.REMOVED && change.document.get("excessThreshold") is Number) {
+                        migrateLegacyThreshold(change.document.reference)
+                    }
+                }
             }
             dataListeners += db.collection("users").addSnapshotListener { snapshot, error ->
                 if (currentUser?.id != user.id || currentUser?.role != UserRole.CEO) return@addSnapshotListener
@@ -828,7 +833,21 @@ class AppStore(context: Context) {
         draws = draws.filterNot { it.id == id }
     }
 
-    /** Port of ExcessSettingsSection.save (null stores `excessThreshold: null`, like the web). */
+    // Older releases stored the default beside the private cuts. Move only the default once.
+    private fun migrateLegacyThreshold(privateRef: DocumentReference) {
+        val drawRef = db.collection("draws").document(privateRef.id)
+        db.runTransaction<Unit> { tx ->
+            val threshold = tx.get(privateRef).getDouble("excessThreshold")
+            if (threshold != null) {
+                val draw = tx.get(drawRef)
+                if (draw.exists()) {
+                    if (!draw.contains(REPORT_THRESHOLD_FIELD)) tx.update(drawRef, REPORT_THRESHOLD_FIELD, threshold)
+                    tx.update(privateRef, "excessThreshold", FieldValue.delete())
+                }
+            }
+        }.addOnFailureListener { Log.w(TAG, "No se pudo migrar el umbral del sorteo ${privateRef.id}", it) }
+    }
+
     suspend fun updateExcessThreshold(drawId: String, threshold: Double?) {
         requireAdmin()
         if (threshold != null && (!threshold.isFinite() || threshold < 0)) {
@@ -837,7 +856,7 @@ class AppStore(context: Context) {
         if (auth.currentUser == null) throw StoreException("Inicia sesión para guardar.")
         val value: Any? = threshold?.let(::firestoreNumber)
         guarded("No se pudo guardar. Inténtalo de nuevo.") {
-            db.collection("drawAdminSettings").document(drawId).set(mapOf("excessThreshold" to value), SetOptions.merge()).await()
+            db.collection("draws").document(drawId).update(mapOf(REPORT_THRESHOLD_FIELD to value)).await()
         }
     }
 

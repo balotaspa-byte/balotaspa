@@ -69,24 +69,22 @@ fun StatsPage() {
     val allTickets = store.tickets
     val draws = store.draws
     val users = store.users
-    val currentUser = store.currentUser
-    val isCEO = currentUser?.role == UserRole.CEO
+    val currentUser = store.currentUser ?: return
+    val isCEO = currentUser.role == UserRole.CEO
     var scopeId by rememberSaveable { mutableStateOf(STATS_SCOPE_MINE) }
     var withoutExcess by rememberSaveable { mutableStateOf(false) }
     val clockTick = rememberMinuteTick()
 
     val reportScope = remember(scopeId, currentUser, users) { resolveStatsScope(scopeId, currentUser, users) }
-    val scopeOptions = remember(currentUser?.id, users) { statsScopeOptions(currentUser?.id, users) }
-    val ownThreshold = currentUser?.excessThreshold
-    val canHideExcess = isCEO || ownThreshold != null
+    val scopeOptions = remember(currentUser.id, users) { statsScopeOptions(currentUser.id, users) }
     val tickets = remember(allTickets, reportScope) { allTickets.filter(reportScope::includes) }
 
     val nowMinutes = remember(clockTick) { getCurrentTimeMinutes() }
-    val drawStats = remember(tickets, draws, nowMinutes) {
+    val drawStats = remember(tickets, draws, nowMinutes, reportScope.isGlobal) {
         val active = draws.mapNotNull { draw ->
             val drawTickets = tickets.filter { draw.id in it.drawIds }
             val soldAmount = toFixed2(drawTickets.sumOf { calculateTicketSalesForDraw(it, draw.id) })
-            if (soldAmount > 0) StatsActiveDraw(draw, drawTickets) else null
+            if (soldAmount > 0 || (!reportScope.isGlobal && draw.isActive)) StatsActiveDraw(draw, drawTickets) else null
         }
         val byDrawId = active.associateBy { it.draw.id }
         val ordered = sortDrawsByActivity(
@@ -111,18 +109,16 @@ fun StatsPage() {
                 contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 16.dp, bottom = 96.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                if (canHideExcess) {
-                    item(key = "scope-controls") {
-                        StatsScopeControls(
-                            isCEO = isCEO,
-                            selectedScopeId = reportScope.id,
-                            scopeOptions = scopeOptions,
-                            onScopeChange = { scopeId = it },
-                            ownThreshold = ownThreshold,
-                            withoutExcess = withoutExcess,
-                            onWithoutExcessChange = { withoutExcess = it },
-                        )
-                    }
+                item(key = "scope-controls") {
+                    StatsScopeControls(
+                        isCEO = isCEO,
+                        selectedScopeId = reportScope.id,
+                        scopeOptions = scopeOptions,
+                        onScopeChange = { scopeId = it },
+                        ownThreshold = currentUser.excessThreshold,
+                        withoutExcess = withoutExcess,
+                        onWithoutExcessChange = { withoutExcess = it },
+                    )
                 }
                 if (drawStats.isNotEmpty()) {
                     items(drawStats, key = { it.draw.id }) { item ->
@@ -131,7 +127,7 @@ fun StatsPage() {
                                 draw = item.draw,
                                 tickets = item.tickets,
                                 reportScope = reportScope,
-                                withoutExcess = withoutExcess && canHideExcess,
+                                withoutExcess = withoutExcess,
                                 nowMinutes = nowMinutes,
                             )
                         }
@@ -186,7 +182,8 @@ private fun StatsScopeControls(
             )
         } else {
             Text(
-                "Tu excedente: desde ${reportPieces(ownThreshold ?: 0.0)} pz por número",
+                ownThreshold?.let { "Tu excedente: más de ${reportPieces(it)} pz por número" }
+                    ?: "Mis ventas · se usa el umbral del sorteo",
                 style = webText(TwSize.x10, FontWeight.Bold, Tw.slate400),
                 modifier = Modifier.weight(1f),
             )

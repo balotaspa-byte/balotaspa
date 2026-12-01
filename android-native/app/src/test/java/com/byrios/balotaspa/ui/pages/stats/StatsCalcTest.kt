@@ -1,11 +1,14 @@
 package com.byrios.balotaspa.ui.pages.stats
 
 import com.byrios.balotaspa.core.AppSettings
+import com.byrios.balotaspa.core.AppUser
 import com.byrios.balotaspa.core.Draw
 import com.byrios.balotaspa.core.DrawEntryGroup
 import com.byrios.balotaspa.core.Entry
 import com.byrios.balotaspa.core.GameType
 import com.byrios.balotaspa.core.Ticket
+import com.byrios.balotaspa.core.UserRole
+import com.byrios.balotaspa.core.drawFromMap
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
@@ -24,6 +27,24 @@ class StatsCalcTest {
         drawEntries = listOf(DrawEntryGroup("d1", "D1", entries.toList(), entries.sumOf { it.amount })),
         total = entries.sumOf { it.amount },
     )
+
+    @Test
+    fun sellersGetOnlyTheirOwnExcessEvenWithoutAPersonalThreshold() {
+        val sharedDraw = drawFromMap("d1", mapOf("reportExcessThreshold" to 10L))!!
+        val ana = AppUser(id = "a", name = "Ana", username = "ana", role = UserRole.VENDEDOR)
+        val luis = ana.copy(id = "b", name = "Luis", username = "luis", excessThreshold = 4.0)
+        val tickets = listOf(
+            ticket("one", chance("07", 13.0), chance("15", 10.0)).copy(userId = ana.id),
+            ticket("two", chance("07", 9.0), chance("31", 1.0)).copy(userId = luis.id),
+        )
+        fun report(user: AppUser, requestedScope: String): Map<String, Double> {
+            val scope = resolveStatsScope(requestedScope, user, listOf(ana, luis))
+            val data = statsComputeDrawData(sharedDraw, tickets.filter(scope::includes), settings)
+            return scope.excessByNumber(sharedDraw, data.salesByNumber)
+        }
+        assertEquals(mapOf("07" to 3.0), report(ana, STATS_SCOPE_GLOBAL))
+        assertEquals(mapOf("07" to 5.0), report(luis, "user:a"))
+    }
 
     @Test
     fun withoutExcessSalesAndPrizesDropInProportion() {

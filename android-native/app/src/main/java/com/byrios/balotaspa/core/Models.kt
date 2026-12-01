@@ -219,6 +219,9 @@ data class AppUser(
 fun Draw.toPublicFirestore(): Map<String, Any?> =
     copy(excessBaseline = null, excessThreshold = null).toFirestore()
 
+// Only the threshold editor writes this field; a regular draw edit must not overwrite it.
+internal const val REPORT_THRESHOLD_FIELD = "reportExcessThreshold"
+
 // ---------------------------------------------------------------------------
 // Parsing helpers (tolerant: never throw, wrong types become null)
 // ---------------------------------------------------------------------------
@@ -363,7 +366,7 @@ fun drawFromMap(id: String, data: Map<String, Any?>): Draw? = runCatching {
         excessBaseline = asMap(data["excessBaseline"])?.mapNotNull { (scope, counts) ->
             asMap(counts)?.let { map -> scope to map.mapNotNull { (number, pieces) -> asDouble(pieces)?.let { number to it } }.toMap() }
         }?.toMap(),
-        excessThreshold = asDouble(data["excessThreshold"]),
+        excessThreshold = asDouble(data.getOrDefault(REPORT_THRESHOLD_FIELD, data["excessThreshold"])),
         digitsMode = asInt(data["digitsMode"]) ?: 2,
         prizeCount = asInt(data["prizeCount"]),
         chancePricePerPiece = asDouble(data["chancePricePerPiece"]),

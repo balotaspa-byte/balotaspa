@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { initializeTestEnvironment, assertFails, assertSucceeds } from '@firebase/rules-unit-testing';
 import {
   collection, deleteDoc, deleteField, doc, getDoc, getDocs, increment, orderBy, query,
-  setDoc, setLogLevel, updateDoc, where, writeBatch,
+  runTransaction, setDoc, setLogLevel, updateDoc, where, writeBatch,
 } from 'firebase/firestore';
 
 const projectId = 'demo-balotaspa-access';
@@ -100,6 +100,26 @@ test('seller ticket listener and QR queries are scoped to their UID, including a
     const result = await assertSucceeds(getDocs(query(collection(db, 'tickets'), where('userId', '==', 'seller-a'), where('id', '==', id))));
     assert.equal(result.size, id === 'own' ? 1 : 0);
   }
+});
+
+test('the migrated report threshold is readable to sellers without exposing cuts or granting edit access', async () => {
+  const admin = dbFor('admin');
+  const privateRef = doc(admin, 'drawAdminSettings/draw');
+  const drawRef = doc(admin, 'draws/draw');
+  await assertSucceeds(runTransaction(admin, async tx => {
+    const legacy = await tx.get(privateRef);
+    await tx.get(drawRef);
+    tx.update(drawRef, { reportExcessThreshold: legacy.get('excessThreshold') });
+    tx.update(privateRef, { excessThreshold: deleteField() });
+  }));
+  assert.deepEqual((await getDoc(privateRef)).data(), { excessBaseline: { global: { '07': 30 } } });
+  const seller = dbFor('seller-a');
+  const draw = doc(seller, 'draws/draw');
+  const published = await assertSucceeds(getDoc(draw));
+  assert.equal(published.get('reportExcessThreshold'), 50);
+  assert.equal(published.get('excessBaseline'), undefined);
+  await assertFails(getDoc(doc(seller, 'drawAdminSettings/draw')));
+  await assertFails(updateDoc(draw, { reportExcessThreshold: 0 }));
 });
 
 test('seller can create, edit and delete own open tickets, not forge ownership or prizes', async () => {
