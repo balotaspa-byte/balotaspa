@@ -23,8 +23,8 @@ or assign a default PIN automatically.
 
 The native APK connects directly to this project's real Firebase Authentication
 and Firestore services. Firebase Hosting is reserved for the in-app update
-manifest (see below) and nothing has been deployed there yet. The debug package
-suffix `.nativepreview` distinguishes the installation, not the database.
+manifest (see below); the current release manifest is published there. The debug
+package suffix `.nativepreview` distinguishes the installation, not the database.
 
 There are two native profiles: Admin (stored as `CEO`) and Vendedor (stored as
 `VENDEDOR`). Active sellers can read their own profile, tickets and archives;
