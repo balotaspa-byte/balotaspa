@@ -101,23 +101,21 @@ by the ignored `android-native/keystore.properties` (a copy is kept in that
 folder). Back up that folder; if it is lost, installed phones cannot receive
 updates and every device must uninstall and reinstall manually.
 
-To publish a version: raise `versionCode`/`versionName` in
-`android-native/app/build.gradle.kts`, then from `android-native` run
-`.\publish-update.ps1 -Notes "What changed"` (add `-Optional` to keep older
-versions usable). It builds the signed release, checks the certificate, package
-and version, and writes the APK and `version.json` to
-`update-site/public/android/`. `-Deploy` uploads that folder to Firebase Hosting
-(never the root `firebase.json`, whose `dist` is the old web app) and verifies
-the published manifest and APK hash.
+To publish a version, increment `versionCode`/`versionName` in
+`android-native/app/build.gradle.kts`, push that commit to `main`, and from
+`android-native` run `.\publish-update.ps1 -Notes "What changed" -Deploy`
+(add `-Optional` to keep older versions usable). The script builds the signed
+release, validates its signature/package/version, uploads the APK to the public
+GitHub Release `v<versionName>`, deploys only `version.json` to Firebase Hosting,
+and verifies the APK SHA-256 and manifest. Firebase Hosting on Spark does not
+allow APK binaries. Keep `balotaspa-byte/balotaspa` public so phones can download
+the release without signing in. The release tag must point at the commit with
+the matching version; run `gh auth login` first if GitHub CLI is not authenticated.
 
-**Pending:** the project is on the Spark plan, which rejects APK files on Hosting
-("Executable files are forbidden on the Spark billing plan"), so `-Deploy`
-currently fails and no update has been published. `version.json` itself is
-allowed. Before the next release choose where the APK is hosted: a public GitHub
-Release (with `apk` in `version.json` set to its absolute https URL; the app
-accepts absolute URLs and follows the redirect) or the Blaze plan. The manifest
-URL built into 0.2.0 stays valid either way. While nothing is published the app
-finds no manifest and shows no prompt.
+The first release must be installed manually once; after that, installed release
+builds check the existing manifest URL and offer the update. The user confirms
+the Android installer, and may need to allow "install unknown apps" for
+BalotasPa. The old `.nativepreview` debug build is a separate app.
 
 The first release must be installed manually once; uninstall the old
 `.nativepreview` build, which is a separate app.

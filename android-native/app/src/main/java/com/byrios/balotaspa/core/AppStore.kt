@@ -175,6 +175,12 @@ class AppStore(context: Context) {
     private var lastConnectionCheckAt = 0L
     private var offlineRetryJob: Job? = null
     private var closed = false
+    /** Día de negocio visto por última vez; al cambiar (02:00 Panamá) se recargan tickets y sorteos. */
+    private var lastBusinessDate = getBusinessDate()
+    private var dayWatchJob: Job? = null
+    /** Sorteos cuyos resultados son de un día anterior: ya no se muestran y el Admin los archiva. */
+    private var staleResultDrawIds: Set<String> = emptySet()
+    private val archivingResultDrawIds = mutableSetOf<String>()
 
     private val authStateListener = FirebaseAuth.AuthStateListener { firebaseAuth ->
         handleAuthState(firebaseAuth.currentUser)
@@ -409,6 +415,7 @@ class AppStore(context: Context) {
     /** Call from Activity.onResume (web `visibilitychange` -> visible). */
     fun onAppResumed() {
         resumeTick++
+        checkBusinessDayChange()
         scope.launch { refreshConnectionState(force = false) }
         scope.launch { ServerTime.sync() }
     }
@@ -494,6 +501,8 @@ class AppStore(context: Context) {
         stopDataSubscriptions()
         subscriptionKey = key
         if (user == null) {
+            dayWatchJob?.cancel()
+            dayWatchJob = null
             tickets = emptyList()
             users = emptyList()
             ticketsOwnerId = null
@@ -509,8 +518,79 @@ class AppStore(context: Context) {
         dataListeners.clear()
     }
 
-    private fun startDataSubscriptions(user: AppUser) {
+    /**
+     * Despierta justo después de las 02:00 de Panamá para que tickets y resultados del día anterior desaparezcan con la
+     * app abierta (la web lo hacía con una función programada que el plan Spark no permite).
+     */
+    private fun startDayWatch() {
+        if (dayWatchJob?.isActive == true) return
+        dayWatchJob = scope.launch {
+            while (isActive) {
+                val now = ServerTime.now()
+                val untilNextDay = getBusinessDayStart(now) + DAY_MS - now
+                delay(untilNextDay.coerceAtLeast(0L) + DAY_CHANGE_MARGIN_MS)
+                checkBusinessDayChange()
+            }
+        }
+    }
+
+    /** `delay` no avanza con el teléfono dormido: también se comprueba al volver a la app. */
+    private fun checkBusinessDayChange() {
         val today = getBusinessDate()
+        if (today == lastBusinessDate) return
+        lastBusinessDate = today
+        draws = draws.map { it.withoutStaleResults(today) }
+        if (currentUser != null) softRefresh()
+    }
+
+    /**
+     * Guarda en `archives` los resultados de días anteriores y los quita del sorteo, como hacía a las 02:00 la función
+     * programada de la web. Solo escribe el Admin; los demás usuarios ya no los ven aunque sigan en el documento.
+     */
+    private fun archiveStaleResults(drawIds: Collection<String>) {
+        drawIds.filter { archivingResultDrawIds.add(it) }.forEach { drawId ->
+            scope.launch {
+                try {
+                    tryArchiveResultsOf(drawId)
+                } finally {
+                    archivingResultDrawIds.remove(drawId)
+                }
+            }
+        }
+    }
+
+    private suspend fun tryArchiveResultsOf(drawId: String) {
+        try {
+            archiveResultsOf(drawId)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            Log.w(TAG, "No se pudieron archivar los resultados de $drawId", error)
+        }
+    }
+
+    /** Transacción: relee el sorteo, comprueba que sus resultados siguen siendo de un día anterior, los archiva y los borra. */
+    private suspend fun archiveResultsOf(drawId: String): Boolean {
+        val drawRef = db.collection("draws").document(drawId)
+        return db.runTransaction { transaction ->
+            val stale = transaction.get(drawRef).data?.let { drawFromMap(drawId, it) }?.takeIf { it.hasStaleResults() }
+            val businessDate = stale?.let(::archivedResultsDate)
+            val archive = stale?.let(::archivedResultsData)
+            if (businessDate == null || archive == null) {
+                false
+            } else {
+                val archiveRef = db.collection(RESULTS_ARCHIVE_COLLECTION).document(resultsArchiveId(businessDate, drawId))
+                transaction.set(archiveRef, archive + ("archivedAt" to FieldValue.serverTimestamp()))
+                transaction.update(drawRef, mapOf("results" to FieldValue.delete(), "resultsEnteredAt" to FieldValue.delete()))
+                true
+            }
+        }.await()
+    }
+
+    private fun startDataSubscriptions(user: AppUser) {
+        startDayWatch()
+        val today = getBusinessDate()
+        lastBusinessDate = today
         tickets = if (ticketsOwnerId == user.id) tickets.filter { getBusinessDateForTimestamp(it.timestamp) == today } else emptyList()
         if (ticketsOwnerId != user.id) ticketsLoadedFor = null
         ticketsOwnerId = user.id
@@ -524,18 +604,24 @@ class AppStore(context: Context) {
                 Log.e(TAG, "Draws subscription error", error)
                 return@addSnapshotListener
             }
-            val remoteDraws = snapshot.documents.mapNotNull { drawFromMap(it.id, it.data ?: emptyMap()) }
-                .map(::withAdminDrawSettings)
+            val businessDate = getBusinessDate()
+            val storedDraws = snapshot.documents.mapNotNull { drawFromMap(it.id, it.data ?: emptyMap()) }
+            val staleDrawIds = storedDraws.filter { it.hasStaleResults(businessDate) }.map { it.id }.toSet()
+            staleResultDrawIds = staleDrawIds
+            val remoteDraws = storedDraws.map { it.withoutStaleResults(businessDate) }.map(::withAdminDrawSettings)
             val previousDraws = draws
             val shouldRecalculate = !receivedDrawsSnapshot || snapshot.documentChanges.any { change ->
                 if (change.type != DocumentChange.Type.MODIFIED) return@any true
-                val next = drawFromMap(change.document.id, change.document.data) ?: return@any true
+                val next = drawFromMap(change.document.id, change.document.data)?.withoutStaleResults(businessDate)
+                    ?: return@any true
                 !isExcessOnlyDrawChange(previousDraws.firstOrNull { it.id == change.document.id }, next)
             }
             receivedDrawsSnapshot = true
             val remoteIds = remoteDraws.map { it.id }.toSet()
-            draws = remoteDraws + previousDraws.filter { it.id !in remoteIds && it.results != null }
+            draws = remoteDraws + previousDraws.map { it.withoutStaleResults(businessDate) }
+                .filter { it.id !in remoteIds && it.results != null }
             if (shouldRecalculate) recalculatePrizes()
+            if (user.role == UserRole.CEO && staleDrawIds.isNotEmpty()) archiveStaleResults(staleDrawIds)
         }
 
         val ticketsBase: Query = if (user.role == UserRole.CEO) {
@@ -1470,6 +1556,8 @@ class AppStore(context: Context) {
     suspend fun setResults(drawId: String, results: List<String>) {
         requireAdmin()
         val draw = draws.firstOrNull { it.id == drawId } ?: throw StoreException("Sorteo no encontrado: $drawId")
+        // Los resultados de un día anterior se guardan en el archivo antes de que los de hoy ocupen su lugar.
+        if (drawId in staleResultDrawIds) tryArchiveResultsOf(drawId)
 
         val updated = draw.copy(results = results, resultsEnteredAt = ServerTime.now())
         guarded("No se pudieron guardar los resultados.") {
@@ -1618,6 +1706,7 @@ class AppStore(context: Context) {
                 user.sellerId?.let { put("sellerId", it) }
                 user.saleLimits?.perNumber?.let { put("saleLimitPerNumber", it) }
                 user.saleLimits?.total?.let { put("saleLimitTotal", it) }
+                user.excessThreshold?.let { put("excessThreshold", it) }
             }
             editor.putString(KEY_CACHED_USER, json.toString())
         }
@@ -1645,6 +1734,7 @@ class AppStore(context: Context) {
                         perNumber = if (json.has("saleLimitPerNumber")) json.getDouble("saleLimitPerNumber") else null,
                         total = if (json.has("saleLimitTotal")) json.getDouble("saleLimitTotal") else null,
                     ).takeUnless { it.isEmpty },
+                    excessThreshold = if (json.has("excessThreshold")) json.getDouble("excessThreshold") else null,
                 )
             }
         }.getOrNull()
@@ -1670,6 +1760,8 @@ class AppStore(context: Context) {
         private const val CONNECTION_RETRY_DELAY_MS = 2_000L
         private const val OFFLINE_RETRY_MS = 8_000L
         private const val SOFT_REFRESH_WAIT_MS = 600L
+        private const val DAY_MS = 24L * 60 * 60 * 1000
+        private const val DAY_CHANGE_MARGIN_MS = 1_000L
         private const val BATCH_SIZE = 450
         private const val SALE_FAILED_MESSAGE = "La venta no pudo ser registrada. Por favor, intente de nuevo."
         private const val PERMISSION_DENIED_MESSAGE = "No tienes permiso para realizar esta acción."

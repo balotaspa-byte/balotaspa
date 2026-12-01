@@ -2,7 +2,6 @@ package com.byrios.balotaspa.ui.pages
 
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,7 +16,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -32,7 +30,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.zIndex
 import com.byrios.balotaspa.core.Draw
 import com.byrios.balotaspa.core.Ticket
 import com.byrios.balotaspa.core.UserRole
@@ -45,31 +42,44 @@ import com.byrios.balotaspa.core.toFixed2
 import com.byrios.balotaspa.ui.Brand
 import com.byrios.balotaspa.ui.LIcon
 import com.byrios.balotaspa.ui.LocalStore
+import com.byrios.balotaspa.ui.SelectOption
 import com.byrios.balotaspa.ui.Tracking
 import com.byrios.balotaspa.ui.Tw
 import com.byrios.balotaspa.ui.TwSize
 import com.byrios.balotaspa.ui.WebPullToRefresh
-import com.byrios.balotaspa.ui.noRippleClick
+import com.byrios.balotaspa.ui.WebSelect
+import com.byrios.balotaspa.ui.WebToggle
+import com.byrios.balotaspa.ui.pages.reports.reportPieces
+import com.byrios.balotaspa.ui.pages.stats.STATS_SCOPE_MINE
 import com.byrios.balotaspa.ui.pages.stats.StatsDrawCard
+import com.byrios.balotaspa.ui.pages.stats.resolveStatsScope
+import com.byrios.balotaspa.ui.pages.stats.statsScopeOptions
 import com.byrios.balotaspa.ui.webText
 import com.composables.icons.lucide.R as LR
 
 private data class StatsActiveDraw(val draw: Draw, val tickets: List<Ticket>)
 
-/** Port of StatsDashboard.tsx (Reportes). */
+/**
+ * Port of StatsDashboard.tsx (Reportes). El Admin elige de quién son las ventas (todos, las suyas o un usuario) y,
+ * con el interruptor, ve cada número sin lo que pasa del umbral de excedente.
+ */
 @Composable
 fun StatsPage() {
     val store = LocalStore.current
     val allTickets = store.tickets
     val draws = store.draws
+    val users = store.users
     val currentUser = store.currentUser
     val isCEO = currentUser?.role == UserRole.CEO
-    var showGlobal by rememberSaveable { mutableStateOf(false) }
+    var scopeId by rememberSaveable { mutableStateOf(STATS_SCOPE_MINE) }
+    var withoutExcess by rememberSaveable { mutableStateOf(false) }
     val clockTick = rememberMinuteTick()
 
-    val tickets = remember(allTickets, isCEO, showGlobal, currentUser?.id) {
-        if (isCEO && showGlobal) allTickets else allTickets.filter { it.userId == currentUser?.id }
-    }
+    val reportScope = remember(scopeId, currentUser, users) { resolveStatsScope(scopeId, currentUser, users) }
+    val scopeOptions = remember(currentUser?.id, users) { statsScopeOptions(currentUser?.id, users) }
+    val ownThreshold = currentUser?.excessThreshold
+    val canHideExcess = isCEO || ownThreshold != null
+    val tickets = remember(allTickets, reportScope) { allTickets.filter(reportScope::includes) }
 
     val nowMinutes = remember(clockTick) { getCurrentTimeMinutes() }
     val drawStats = remember(tickets, draws, nowMinutes) {
@@ -93,7 +103,6 @@ fun StatsPage() {
         val pinnedIds = pinned.map { it.draw.id }.toSet()
         pinned + ordered.filter { it.draw.id !in pinnedIds }
     }
-    val reportScope = if (showGlobal) "global" else "local"
 
     Box(Modifier.fillMaxSize().background(Brand.darkBg)) {
         WebPullToRefresh(onRefresh = { store.softRefresh() }, modifier = Modifier.fillMaxSize()) {
@@ -102,6 +111,19 @@ fun StatsPage() {
                 contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 16.dp, bottom = 96.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
+                if (canHideExcess) {
+                    item(key = "scope-controls") {
+                        StatsScopeControls(
+                            isCEO = isCEO,
+                            selectedScopeId = reportScope.id,
+                            scopeOptions = scopeOptions,
+                            onScopeChange = { scopeId = it },
+                            ownThreshold = ownThreshold,
+                            withoutExcess = withoutExcess,
+                            onWithoutExcessChange = { withoutExcess = it },
+                        )
+                    }
+                }
                 if (drawStats.isNotEmpty()) {
                     items(drawStats, key = { it.draw.id }) { item ->
                         Box(Modifier.animateItem(fadeInSpec = tween(200), fadeOutSpec = tween(200))) {
@@ -109,6 +131,7 @@ fun StatsPage() {
                                 draw = item.draw,
                                 tickets = item.tickets,
                                 reportScope = reportScope,
+                                withoutExcess = withoutExcess && canHideExcess,
                                 nowMinutes = nowMinutes,
                             )
                         }
@@ -134,38 +157,44 @@ fun StatsPage() {
                 }
             }
         }
+    }
+}
 
+@Composable
+private fun StatsScopeControls(
+    isCEO: Boolean,
+    selectedScopeId: String,
+    scopeOptions: List<SelectOption>,
+    onScopeChange: (String) -> Unit,
+    ownThreshold: Double?,
+    withoutExcess: Boolean,
+    onWithoutExcessChange: (Boolean) -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth().padding(bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
         if (isCEO) {
-            val shape = RoundedCornerShape(6.dp)
-            Row(
-                Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(top = 4.dp, end = 12.dp)
-                    .zIndex(10f)
-                    .clip(shape)
-                    .background(Brand.darkBg.copy(alpha = 0.9f))
-                    .border(1.dp, Color.White.copy(alpha = 0.10f), shape)
-                    .padding(1.dp),
-            ) {
-                listOf(false to "Local", true to "Global").forEach { (id, label) ->
-                    val active = showGlobal == id
-                    Box(
-                        Modifier
-                            .height(14.dp)
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(if (active) Color.White.copy(alpha = 0.15f) else Color.Transparent)
-                            .noRippleClick { showGlobal = id }
-                            .padding(horizontal = 6.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            label.uppercase(),
-                            style = webText(TwSize.xxs, FontWeight.Black, if (active) Color.White else Tw.slate500, Tracking.widest)
-                                .copy(lineHeight = TwSize.xxs),
-                        )
-                    }
-                }
-            }
+            WebSelect(
+                value = selectedScopeId,
+                options = scopeOptions,
+                onSelect = onScopeChange,
+                modifier = Modifier.weight(1f),
+                textStyle = webText(TwSize.xs, FontWeight.Black, Color.White),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+            )
+        } else {
+            Text(
+                "Tu excedente: desde ${reportPieces(ownThreshold ?: 0.0)} pz por número",
+                style = webText(TwSize.x10, FontWeight.Bold, Tw.slate400),
+                modifier = Modifier.weight(1f),
+            )
+        }
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text("SIN EXCEDENTES", style = webText(TwSize.x9, FontWeight.Black, Tw.slate400, Tracking.widest))
+            Spacer(Modifier.height(4.dp))
+            WebToggle(checked = withoutExcess, onCheckedChange = onWithoutExcessChange, onColor = Tw.emerald500)
         }
     }
 }

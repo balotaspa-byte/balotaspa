@@ -33,6 +33,19 @@ fun hasCompleteDrawResults(draw: Draw): Boolean {
         results.withIndex().all { (index, result) -> result.length == getDrawPrizeDigits(draw, index) }
 }
 
+/**
+ * Resultados ingresados en un día de negocio anterior al de [businessDate]. Ya no valen para hoy: la web los borraba
+ * a las 02:00 (Panamá) con una función programada y aquí los oculta la app y el Admin los archiva.
+ * Sin `resultsEnteredAt` no se pueden fechar, así que se conservan.
+ */
+fun Draw.hasStaleResults(businessDate: String = getBusinessDate()): Boolean {
+    val enteredAt = resultsEnteredAt ?: return false
+    return !results.isNullOrEmpty() && getBusinessDateForTimestamp(enteredAt) < businessDate
+}
+
+fun Draw.withoutStaleResults(businessDate: String = getBusinessDate()): Draw =
+    if (hasStaleResults(businessDate)) copy(results = null, resultsEnteredAt = null) else this
+
 /** "1ro", "2do", "3ro"... (labels for result inputs). */
 fun getPrizePositionLabel(index: Int): String = PRIZE_POSITION_LABELS.getOrNull(index) ?: "${index + 1}mo"
 

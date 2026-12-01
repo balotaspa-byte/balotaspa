@@ -5,10 +5,12 @@ import com.byrios.balotaspa.core.Draw
 import com.byrios.balotaspa.core.ExcessRow
 import com.byrios.balotaspa.core.GameType
 import com.byrios.balotaspa.core.Ticket
+import com.byrios.balotaspa.core.calculateEntryPrize
 import com.byrios.balotaspa.core.calculateTicketPayoutForDraw
 import com.byrios.balotaspa.core.calculateTicketSalesForDraw
 import com.byrios.balotaspa.core.getEntriesForDraw
 import com.byrios.balotaspa.core.hasCompleteDrawResults
+import com.byrios.balotaspa.core.piecesWithoutExcess
 import com.byrios.balotaspa.core.toFixed2
 
 /** Aggregated PALÉ / BILLETE combination (web `combinationsMap` entry with `quantity`). */
@@ -29,6 +31,10 @@ internal data class StatsDrawData(
     val salesBillete: Double,
     val salesPale: Double,
     val salesByNumber: Map<String, Double>,
+    /** Dinero de chance por número (suma de los importes de sus jugadas). */
+    val chanceAmountByNumber: Map<String, Double>,
+    /** Premio de chance por número; vacío mientras el sorteo no tiene resultados completos. */
+    val chancePrizeByNumber: Map<String, Double>,
     val combinations: List<StatsCombination>,
     val chanceRows: List<ExcessRow>,
     val isLoss: Boolean,
@@ -55,6 +61,8 @@ internal fun statsComputeDrawData(draw: Draw, tickets: List<Ticket>, settings: A
     }
 
     val salesByNumber = LinkedHashMap<String, Double>()
+    val amountByNumber = LinkedHashMap<String, Double>()
+    val prizeByNumber = LinkedHashMap<String, Double>()
     val combinations = LinkedHashMap<String, StatsCombination>()
     var salesChance = 0.0
     var salesBillete = 0.0
@@ -69,6 +77,11 @@ internal fun statsComputeDrawData(draw: Draw, tickets: List<Ticket>, settings: A
                     salesChance += amount
                     val num = if (e.number.length == 4) e.number.takeLast(2) else e.number
                     salesByNumber[num] = (salesByNumber[num] ?: 0.0) + pieces
+                    amountByNumber[num] = (amountByNumber[num] ?: 0.0) + amount
+                    if (hasResults) {
+                        val prize = calculateEntryPrize(e, draw, settings).prize
+                        if (prize > 0) prizeByNumber[num] = (prizeByNumber[num] ?: 0.0) + prize
+                    }
                 }
                 else -> {
                     if (e.type == GameType.PALE) salesPale += amount else salesBillete += amount
@@ -105,9 +118,54 @@ internal fun statsComputeDrawData(draw: Draw, tickets: List<Ticket>, settings: A
         salesBillete = salesBillete,
         salesPale = salesPale,
         salesByNumber = salesByNumber,
+        chanceAmountByNumber = amountByNumber,
+        chancePrizeByNumber = prizeByNumber,
         combinations = sortedCombinations,
         chanceRows = chanceRows,
         isLoss = isLoss,
         isWinnerDraw = isWinnerDraw,
+    )
+}
+
+/**
+ * Reporte sin excedentes: cada número de chance cuenta hasta [threshold] y su venta y sus premios bajan en la
+ * misma proporción. Palés y billetes no se tocan. Sin umbral válido devuelve [data] tal cual.
+ */
+internal fun statsWithoutExcess(data: StatsDrawData, threshold: Double?, hasResults: Boolean): StatsDrawData {
+    if (threshold == null || !threshold.isFinite() || threshold < 0) return data
+
+    val keptSales = LinkedHashMap<String, Double>()
+    val keptAmounts = LinkedHashMap<String, Double>()
+    val keptPrizes = LinkedHashMap<String, Double>()
+    var keptChanceMoney = 0.0
+    var removedPrizes = 0.0
+    data.salesByNumber.forEach { (number, pieces) ->
+        val kept = piecesWithoutExcess(pieces, threshold)
+        val factor = if (pieces <= 0.0 || kept >= pieces) 1.0 else kept / pieces
+        val amount = (data.chanceAmountByNumber[number] ?: 0.0) * factor
+        val prize = (data.chancePrizeByNumber[number] ?: 0.0) * factor
+        keptChanceMoney += amount
+        removedPrizes += (data.chancePrizeByNumber[number] ?: 0.0) - prize
+        if (kept > 0) {
+            keptSales[number] = kept
+            keptAmounts[number] = amount
+            if (prize > 0) keptPrizes[number] = prize
+        }
+    }
+
+    val totalSoldMoney = toFixed2(data.totalSoldMoney - data.salesChance + keptChanceMoney)
+    val totalPrizes = toFixed2(data.totalPrizes - removedPrizes)
+    val isLoss = totalPrizes > totalSoldMoney
+    return data.copy(
+        totalSoldMoney = totalSoldMoney,
+        totalFractions = keptSales.values.sum(),
+        totalPrizes = totalPrizes,
+        salesChance = toFixed2(keptChanceMoney),
+        salesByNumber = keptSales,
+        chanceAmountByNumber = keptAmounts,
+        chancePrizeByNumber = keptPrizes,
+        chanceRows = statsSortRows(keptSales.map { (number, pieces) -> ExcessRow(number, pieces) }),
+        isLoss = isLoss,
+        isWinnerDraw = hasResults && totalPrizes > 0 && !isLoss,
     )
 }

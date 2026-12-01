@@ -56,6 +56,14 @@ import com.composables.icons.lucide.R as LR
 private val USERS_ROLES = listOf(UserRole.VENDEDOR, UserRole.CEO)
 private val USERS_ROLE_OPTIONS = USERS_ROLES.map { SelectOption(it.name, it.label) }
 private val USERS_NON_DIGITS = Regex("\\D")
+
+/** Cantidad decimal positiva: solo dígitos y un punto (la coma se toma como punto). */
+private fun usersExcessDigits(text: String): String {
+    val clean = text.replace(',', '.').filter { it.isDigit() || it == '.' }
+    val dot = clean.indexOf('.')
+    val single = if (dot < 0) clean else clean.substring(0, dot + 1) + clean.substring(dot + 1).replace(".", "")
+    return single.take(9)
+}
 private val USERS_WHITESPACE = Regex("\\s")
 
 private enum class UsersShareResult { SHARED, COPIED, FAILED }
@@ -87,6 +95,8 @@ private data class UsersEditState(
     /** Vacío = usa el límite global; "0" = sin límite. */
     val limitPerNumber: String = "",
     val limitTotal: String = "",
+    /** Piezas por número desde las que las ventas del usuario cuentan como excedente. Vacío o 0 = sin excedente propio. */
+    val excessThreshold: String = "",
 )
 
 /** Port of UsersSettingsSection.tsx. */
@@ -117,6 +127,7 @@ internal fun SettingsUsersSection() {
                     perNumber = user.limitPerNumber.toLongOrNull()?.toDouble(),
                     total = user.limitTotal.toLongOrNull()?.toDouble(),
                 )
+                val excessThreshold = user.excessThreshold.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0 }
                 store.updateUser(
                     user.id,
                     mapOf(
@@ -126,6 +137,7 @@ internal fun SettingsUsersSection() {
                         "role" to user.role,
                         "status" to user.status,
                         "saleLimits" to (saleLimits.takeUnless { it.isEmpty } ?: FieldValue.delete()),
+                        "excessThreshold" to (excessThreshold ?: FieldValue.delete()),
                     ),
                 )
                 editingUser = null
@@ -207,6 +219,7 @@ internal fun SettingsUsersSection() {
                                     status = user.status,
                                     limitPerNumber = user.saleLimits?.perNumber?.let(::settingsJsNumber).orEmpty(),
                                     limitTotal = user.saleLimits?.total?.let(::settingsJsNumber).orEmpty(),
+                                    excessThreshold = user.excessThreshold?.let(::settingsJsNumber).orEmpty(),
                                 )
                                 updateError = null
                             },
@@ -297,6 +310,14 @@ private fun UsersRow(user: AppUser, onShare: () -> Unit, onToggle: () -> Unit, o
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+            user.excessThreshold?.let { threshold ->
+                Text(
+                    "Excedente propio: desde ${settingsJsNumber(threshold)} pz por número",
+                    style = webText(TwSize.xs, FontWeight.Bold, Tw.emerald300),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             UsersIconButton(LR.drawable.lucide_ic_share_2, Tw.slate500, onClick = onShare)
@@ -373,6 +394,18 @@ private fun UsersEditForm(
         }
         Text(
             "Piezas en el sorteo del día. Vacío = usa el límite global; 0 = sin límite.",
+            style = webText(TwSize.xs, FontWeight.Normal, Tw.slate400),
+        )
+        SettingsField("Excedente propio (piezas por número)") {
+            SettingsInput(
+                state.excessThreshold,
+                { onChange(state.copy(excessThreshold = usersExcessDigits(it))) },
+                placeholder = "Sin excedente propio",
+                keyboardType = KeyboardType.Decimal,
+            )
+        }
+        Text(
+            "Lo que este usuario venda de un número por encima de esta cantidad es su excedente: lo ve y lo comparte desde Reportes. Vacío o 0 = sin excedente propio.",
             style = webText(TwSize.xs, FontWeight.Normal, Tw.slate400),
         )
         if (error != null) {

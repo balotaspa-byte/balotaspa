@@ -29,6 +29,7 @@ internal fun StatsNumberGrid(
     drawId: String,
     salesByNumber: Map<String, Double>,
     results: List<String>?,
+    userId: String? = null,
 ) {
     var selectedNumber by remember { mutableStateOf<String?>(null) }
     val maxAmount = salesByNumber.values.maxOrNull() ?: 0.0
@@ -67,6 +68,6 @@ internal fun StatsNumberGrid(
     }
 
     selectedNumber?.let { number ->
-        TicketsForNumberModal(drawId = drawId, number = number, onClose = { selectedNumber = null })
+        TicketsForNumberModal(drawId = drawId, number = number, userId = userId, onClose = { selectedNumber = null })
     }
 }

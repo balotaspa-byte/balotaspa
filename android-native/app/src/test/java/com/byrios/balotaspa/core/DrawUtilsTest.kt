@@ -43,6 +43,37 @@ class DrawUtilsTest {
     }
 
     @Test
+    fun resultsOfAPreviousBusinessDayAreStale() {
+        val dayStart = java.time.Instant.parse("2026-03-10T07:00:00Z").toEpochMilli()
+        val draw = Draw(id = "d", results = listOf("12", "34", "56"))
+
+        assertTrue(draw.copy(resultsEnteredAt = dayStart - 1).hasStaleResults("2026-03-10"))
+        assertFalse(draw.copy(resultsEnteredAt = dayStart).hasStaleResults("2026-03-10"))
+        assertFalse(draw.copy(resultsEnteredAt = dayStart + 3_600_000).hasStaleResults("2026-03-10"))
+        assertTrue(draw.copy(resultsEnteredAt = dayStart).hasStaleResults("2026-03-11"))
+    }
+
+    @Test
+    fun resultsWithoutDateOrWithoutValuesAreNeverStale() {
+        val old = java.time.Instant.parse("2026-01-01T12:00:00Z").toEpochMilli()
+
+        assertFalse(Draw(id = "d", results = listOf("12", "34", "56")).hasStaleResults("2026-03-10"))
+        assertFalse(Draw(id = "d", results = emptyList(), resultsEnteredAt = old).hasStaleResults("2026-03-10"))
+        assertFalse(Draw(id = "d", results = null, resultsEnteredAt = old).hasStaleResults("2026-03-10"))
+    }
+
+    @Test
+    fun staleResultsAreHiddenButTodaysAreKept() {
+        val dayStart = java.time.Instant.parse("2026-03-10T07:00:00Z").toEpochMilli()
+        val stale = Draw(id = "d", results = listOf("12", "34", "56"), resultsEnteredAt = dayStart - 1)
+        val fresh = stale.copy(resultsEnteredAt = dayStart)
+
+        assertEquals(stale.copy(results = null, resultsEnteredAt = null), stale.withoutStaleResults("2026-03-10"))
+        assertTrue(fresh === fresh.withoutStaleResults("2026-03-10"))
+        assertEquals(DrawStatus.OPEN, getDrawStatus(stale.withoutStaleResults("2026-03-10"), nowMinutes = 600))
+    }
+
+    @Test
     fun resultDigitsFollowTheSpecialSegments() {
         val special = Draw(
             id = "s",

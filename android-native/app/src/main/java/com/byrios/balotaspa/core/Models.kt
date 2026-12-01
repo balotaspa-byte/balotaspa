@@ -212,6 +212,8 @@ data class AppUser(
     val createdAt: Long? = null,
     /** Null: usa los límites globales por vendedor. */
     val saleLimits: UserSaleLimits? = null,
+    /** Piezas por número a partir de las cuales las ventas de este usuario cuentan como excedente. Null: sin excedente propio. */
+    val excessThreshold: Double? = null,
 )
 
 fun Draw.toPublicFirestore(): Map<String, Any?> =
@@ -655,6 +657,7 @@ fun AppUser.toFirestore(): Map<String, Any?> = buildMap<String, Any?> {
     putIfNotNull("pin", pin)
     putIfNotNull("createdAt", createdAt?.let { Timestamp(Date(it)) })
     putIfNotNull("saleLimits", saleLimits?.takeUnless { it.isEmpty }?.toFirestore())
+    putIfNotNull("excessThreshold", excessThreshold?.let(::firestoreNumber))
 }
 
 /** Returns null when the role is not supported (the web skips those profiles). */
@@ -672,6 +675,7 @@ fun appUserFromMap(id: String, data: Map<String, Any?>): AppUser? = runCatching<
         pin = asString(data["pin"]),
         createdAt = millisOf(data["createdAt"]),
         saleLimits = userSaleLimitsFromMap(asMap(data["saleLimits"])),
+        excessThreshold = asDouble(data["excessThreshold"])?.takeIf { it > 0 },
     )
 }.getOrNull()
 

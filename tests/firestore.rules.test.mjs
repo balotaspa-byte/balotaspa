@@ -260,3 +260,42 @@ test('sale limits: counters are shared by active users, only admin configures li
   await assertSucceeds(setDoc(doc(admin, 'saleCounters/draw_2026-01-01'), counter('draw', '2026-01-01', { '07': 4 })));
   await assertSucceeds(deleteDoc(doc(admin, 'saleCounters/draw_2026-01-01')));
 });
+
+test('results from a previous business day no longer close the draw; today\'s and undated results still do', async () => {
+  const results = ['07', '08', '09'];
+  await seed({
+    'draws/yesterday': { isActive: true, closeTimeSort: null, results, resultsEnteredAt: now - 2 * 86400000 },
+    'draws/today': { isActive: true, closeTimeSort: null, results, resultsEnteredAt: now },
+    'draws/undated': { isActive: true, closeTimeSort: null, results },
+  });
+  for (const user of ['seller-a', 'admin']) {
+    const db = dbFor(user);
+    await assertSucceeds(setDoc(doc(db, `tickets/${user}-yesterday`), ticket(`${user}-yesterday`, user, 'yesterday')));
+    await assertFails(setDoc(doc(db, `tickets/${user}-today`), ticket(`${user}-today`, user, 'today')));
+    await assertFails(setDoc(doc(db, `tickets/${user}-undated`), ticket(`${user}-undated`, user, 'undated')));
+  }
+});
+
+test('admin archives the results of a previous day and clears them from the draw; sellers cannot touch the archive', async () => {
+  await seed({ 'draws/old': { isActive: true, closeTimeSort: null, results: ['07', '08', '09'], resultsEnteredAt: now - 2 * 86400000 } });
+  const archive = {
+    businessDate: '2026-01-01', drawId: 'old', drawName: 'Sorteo', drawTime: '21:30', drawTimeSort: 1290,
+    results: ['07', '08', '09'], enteredAt: now - 2 * 86400000, archivedAt: now,
+  };
+  const admin = dbFor('admin');
+  const archiving = writeBatch(admin);
+  archiving.set(doc(admin, 'archives/2026-01-01_old'), archive);
+  archiving.update(doc(admin, 'draws/old'), { results: deleteField(), resultsEnteredAt: deleteField() });
+  await assertSucceeds(archiving.commit());
+  const cleared = (await assertSucceeds(getDoc(doc(admin, 'draws/old')))).data();
+  assert.equal(cleared.results, undefined);
+  assert.equal(cleared.resultsEnteredAt, undefined);
+  const byDate = query(collection(admin, 'archives'), where('businessDate', '==', '2026-01-01'));
+  assert.deepEqual((await assertSucceeds(getDocs(byDate))).docs.map(d => d.id), ['2026-01-01_old']);
+
+  const seller = dbFor('seller-a');
+  await assertFails(getDoc(doc(seller, 'archives/2026-01-01_old')));
+  await assertFails(getDocs(collection(seller, 'archives')));
+  await assertFails(setDoc(doc(seller, 'archives/forged'), archive));
+  await assertFails(updateDoc(doc(seller, 'draws/old'), { results: deleteField() }));
+});

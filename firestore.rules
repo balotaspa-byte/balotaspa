@@ -30,12 +30,21 @@ service cloud.firestore {
           math.floor((request.time.toMillis() - 25200000) / 86400000);
     }
 
+    // Resultados de un día de negocio anterior (el día cambia a las 02:00 de Panamá): ya no cierran el sorteo de hoy.
+    // La app los oculta y el Admin los archiva; sin fecha de ingreso no se pueden considerar vencidos.
+    function staleResults(draw) {
+      let enteredAt = draw.get('resultsEnteredAt', null);
+      return enteredAt is int
+        && math.floor((enteredAt - 25200000) / 86400000) <
+          math.floor((request.time.toMillis() - 25200000) / 86400000);
+    }
+
     function openDraw(drawId) {
       let draw = get(/databases/$(database)/documents/draws/$(drawId)).data;
       let nowMinutes = (request.time.hours() * 60 + request.time.minutes() + 1140) % 1440;
       let close = draw.get('closeTimeSort', null);
       return draw.isActive == true && draw.get('drawType', 'normal') != 'special'
-        && (draw.get('results', null) == null || draw.results.size() == 0)
+        && (draw.get('results', null) == null || draw.results.size() == 0 || staleResults(draw))
         && (close == null || (nowMinutes + 1320) % 1440 < (close + 1320) % 1440);
     }
 

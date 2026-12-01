@@ -63,9 +63,9 @@ private data class TicketsForNumberInfo(val ticket: Ticket, val totalAmount: Dou
 
 private val TicketsForNumberGradient = Brush.verticalGradient(listOf(Color(0xFF2A1C43), Color(0xFF170D2C)))
 
-/** Port of src/components/Sales/TicketsForNumberModal.tsx. */
+/** Port of src/components/Sales/TicketsForNumberModal.tsx. [userId] limits the list to one seller's tickets. */
 @Composable
-fun TicketsForNumberModal(drawId: String, number: String, entryType: GameType? = null, onClose: () -> Unit) {
+fun TicketsForNumberModal(drawId: String, number: String, entryType: GameType? = null, userId: String? = null, onClose: () -> Unit) {
     val store = LocalStore.current
     val tickets = store.tickets
     val draws = store.draws
@@ -74,7 +74,7 @@ fun TicketsForNumberModal(drawId: String, number: String, entryType: GameType? =
     val draw = remember(draws, drawId) { draws.find { it.id == drawId } } ?: return
     val isSpecialDraw = draw.drawType == "special"
 
-    val relevantTicketsInfo = remember(tickets, drawId, number, draw, entryType) {
+    val relevantTicketsInfo = remember(tickets, drawId, number, draw, entryType, userId) {
         fun matches(entry: Entry): Boolean {
             val chanceNumber = if (isSpecialDraw) entry.number else if (entry.number.length == 4) entry.number.takeLast(2) else entry.number
             if (entryType != null) {
@@ -97,6 +97,7 @@ fun TicketsForNumberModal(drawId: String, number: String, entryType: GameType? =
         }
 
         tickets.mapNotNull { ticket ->
+            if (userId != null && ticket.userId != userId) return@mapNotNull null
             val entriesForNumber = normalizeTicketDrawEntries(ticket)
                 .filter { it.drawId == drawId }
                 .flatMap { it.entries }

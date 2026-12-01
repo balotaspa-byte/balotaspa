@@ -30,6 +30,8 @@ internal data class BestSellingReportData(
     val chances: List<ReportRow>,
     val combinations: List<ReportRow>,
     val chancesGrid: Map<String, Double>? = null,
+    /** Aclaración junto al filtro: de quién son las ventas y si se quitó el excedente. */
+    val scopeNote: String? = null,
 )
 
 internal data class SettlementDrawSummary(
@@ -287,6 +289,10 @@ internal suspend fun createBestSellingPdf(context: Context, data: BestSellingRep
         page.centered("Filtro: ${data.category}", y, 9f, pdfRegular)
         y -= 18
     }
+    if (!data.scopeNote.isNullOrEmpty()) {
+        page.centered(pdfFitText(data.scopeNote, pdfRegular, 9f, PDF_CONTENT_WIDTH), y, 9f, pdfRegular)
+        y -= 18
+    }
 
     val boxHeight = 62f
     page.rect(PDF_MARGIN, y - boxHeight, PDF_CONTENT_WIDTH, boxHeight, pdfRgb(0.09, 0.55, 0.29))
@@ -322,7 +328,9 @@ internal suspend fun createBestSellingImage(data: BestSellingReportData): Bitmap
     val hasChanceGrid = sales.values.any { it > 0 }
     val gridHeight = if (hasChanceGrid) 10 * 78f + 9 * 8f else 0f
     val comboRows = ceil(data.combinations.size / comboColumns.toDouble()).toInt()
-    val height = max(if (hasChanceGrid) 1220f else 500f, 330 + gridHeight + 90 + comboRows * comboRowHeight + 70)
+    // La nota baja el resto del contenido para no tapar el recuadro del total.
+    val noteShift = if (data.scopeNote.isNullOrEmpty()) 0f else 26f
+    val height = max(if (hasChanceGrid) 1220f else 500f, 330 + gridHeight + 90 + comboRows * comboRowHeight + 70) + noteShift
     val bitmap = Bitmap.createBitmap((width * scale).toInt(), (height * scale).toInt(), Bitmap.Config.ARGB_8888)
     val canvas = Canvas(bitmap)
     canvas.scale(scale, scale)
@@ -333,16 +341,19 @@ internal suspend fun createBestSellingImage(data: BestSellingReportData): Bitmap
     if (!data.category.isNullOrEmpty()) {
         canvas.drawText("FILTRO: ${data.category.uppercase()}", width / 2, 136f, imgPaint(true, 18f, "#64748b", Paint.Align.CENTER))
     }
+    if (!data.scopeNote.isNullOrEmpty()) {
+        canvas.drawText(data.scopeNote, width / 2, 164f, imgPaint(false, 18f, "#64748b", Paint.Align.CENTER))
+    }
 
-    canvas.drawRect(margin, 154f, width - margin, 154f + 116f, Paint().apply { color = imgColor("#16a34a") })
-    canvas.drawText("TOTAL VENDIDO", width / 2, 197f, imgPaint(true, 20f, "#dcfce7", Paint.Align.CENTER))
-    canvas.drawText(data.totalSold, width / 2, 252f, imgPaint(true, 48f, "#ffffff", Paint.Align.CENTER))
+    canvas.drawRect(margin, 154f + noteShift, width - margin, 154f + noteShift + 116f, Paint().apply { color = imgColor("#16a34a") })
+    canvas.drawText("TOTAL VENDIDO", width / 2, 197f + noteShift, imgPaint(true, 20f, "#dcfce7", Paint.Align.CENTER))
+    canvas.drawText(data.totalSold, width / 2, 252f + noteShift, imgPaint(true, 48f, "#ffffff", Paint.Align.CENTER))
 
     val gridX = margin
     val gridWidth = width - margin * 2
-    var combosY = 300f
+    var combosY = 300f + noteShift
     if (hasChanceGrid) {
-        val contentY = 290f
+        val contentY = 290f + noteShift
         canvas.drawText(
             if (data.isExcess) "GRID DE EXCEDENTES" else "GRID DE CHANCES", gridX, contentY,
             imgPaint(true, 26f, "#0f172a", Paint.Align.LEFT),

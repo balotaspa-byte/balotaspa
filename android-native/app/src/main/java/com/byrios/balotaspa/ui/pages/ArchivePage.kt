@@ -49,14 +49,19 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.byrios.balotaspa.core.ArchivedResults
 import com.byrios.balotaspa.core.Draw
+import com.byrios.balotaspa.core.RESULTS_ARCHIVE_COLLECTION
 import com.byrios.balotaspa.core.Ticket
 import com.byrios.balotaspa.core.UserRole
+import com.byrios.balotaspa.core.archivedResultsFromMap
+import com.byrios.balotaspa.core.formatAMPM
 import com.byrios.balotaspa.core.formatCurrency
 import com.byrios.balotaspa.core.formatPlayNumberForDisplay
 import com.byrios.balotaspa.core.getBusinessDate
 import com.byrios.balotaspa.core.getCustomerDisplayName
 import com.byrios.balotaspa.core.jsNumberToString
+import com.byrios.balotaspa.core.toBusinessMinutes
 import com.byrios.balotaspa.ui.Brand
 import com.byrios.balotaspa.ui.LIcon
 import com.byrios.balotaspa.ui.LocalStore
@@ -81,6 +86,8 @@ import com.google.firebase.firestore.Query
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneOffset
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.tasks.await
 import com.composables.icons.lucide.R as LR
 
 private data class ArchiveTicketToShare(val ticket: Ticket, val drawSnapshots: List<Draw>)
@@ -113,6 +120,33 @@ fun ArchivePage() {
 
     val today = getBusinessDate()
     var singleDate by rememberSaveable { mutableStateOf(today) }
+
+    // Los resultados de días anteriores los guarda el Admin al cambiar el día (ver AppStore.archiveStaleResults).
+    var archivedResults by remember { mutableStateOf<List<ArchivedResults>>(emptyList()) }
+    var resultsLoading by remember { mutableStateOf(false) }
+    LaunchedEffect(isCEO, singleDate) {
+        if (!isCEO) {
+            archivedResults = emptyList()
+            resultsLoading = false
+            return@LaunchedEffect
+        }
+        resultsLoading = true
+        archivedResults = try {
+            FirebaseFirestore.getInstance().collection(RESULTS_ARCHIVE_COLLECTION)
+                .whereEqualTo("businessDate", singleDate)
+                .get()
+                .await()
+                .documents
+                .mapNotNull { archivedResultsFromMap(it.data ?: emptyMap()) }
+                .sortedBy { item -> item.drawTimeSort?.let(::toBusinessMinutes) ?: Int.MAX_VALUE }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            android.util.Log.e("ArchivePage", "Archived results load error", error)
+            emptyList()
+        }
+        resultsLoading = false
+    }
 
     DisposableEffect(currentUser?.id, currentUser?.role, selectedUserId) {
         val user = currentUser
@@ -233,6 +267,25 @@ fun ArchivePage() {
                             modifier = Modifier.weight(1f),
                         )
                         LIcon(LR.drawable.lucide_ic_calendar, size = 14.dp, tint = Tw.slate200)
+                    }
+                }
+            }
+
+            // Archived results (Admin only; sellers cannot read the collection)
+            if (isCEO) {
+                ArchiveCard(verticalSpacing = 8.dp) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "RESULTADOS ARCHIVADOS",
+                            style = webText(TwSize.x9, FontWeight.Black, Tw.slate500, Tracking.widest),
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(archiveDateLabel(singleDate), style = webText(TwSize.x9, FontWeight.Bold, Tw.slate500))
+                    }
+                    when {
+                        resultsLoading -> ArchiveCenteredNote("Cargando resultados...")
+                        archivedResults.isEmpty() -> ArchiveCenteredNote("Sin resultados archivados para esta fecha")
+                        else -> archivedResults.forEach { ArchivedResultsRow(it) }
                     }
                 }
             }
@@ -495,6 +548,48 @@ private fun ArchiveCenteredNote(text: String) {
         textAlign = TextAlign.Center,
         modifier = Modifier.fillMaxWidth().padding(vertical = 16.dp),
     )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ArchivedResultsRow(item: ArchivedResults) {
+    val shape = RoundedCornerShape(8.dp)
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(Brand.darkBg)
+            .border(1.dp, Color.White.copy(alpha = 0.10f), shape)
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                item.drawName.uppercase(),
+                style = webText(TwSize.x11, FontWeight.Black, Color.White),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(formatAMPM(item.drawTime).uppercase(), style = webText(TwSize.x9, FontWeight.Bold, Tw.slate500))
+        }
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            item.results.forEach { result ->
+                Text(
+                    result,
+                    style = webText(TwSize.x9, FontWeight.Black, Tw.slate900),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(Color.White)
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                )
+            }
+        }
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
