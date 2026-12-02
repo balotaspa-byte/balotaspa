@@ -53,4 +53,15 @@ class DrawScheduleTest {
             assertThrows(StoreException::class.java) { validateSchedule(days, draw, first - 1) }
         }
     }
+
+    @Test fun pendingDrawIsSelectableWithoutSalesButPublishingWaitsUntilItsClosingMinute() {
+        val close = panamaMidnight(first) + 18 * 60 * 60_000L
+        for (time in listOf(panamaMidnight(first - 2), close - 1, close, panamaMidnight(first + 1))) {
+            assertTrue(draw.isPendingForResults(emptyList(), panamaDay(time)))
+            assertEquals(time == close, draw.canRecordResults(time))
+        }
+        assertFalse(draw.isPendingForResults(emptyList(), second + 1))
+        assertFalse(draw.copy(isActive = false).isPendingForResults(emptyList(), first))
+        assertFalse(draw.copy(results = listOf("07", "08", "09")).isPendingForResults(emptyList(), first))
+    }
 }

@@ -87,7 +87,12 @@ At midnight the completed occurrence moves to Archivos, even with no Admin
 online. The next date starts empty; without a next date sales stay closed.
 Tickets show their saved draw date (`drawDay`, displayed as `DD/MM/YYYY`) beside
 the draw name on screen, in shared images and PDFs, and in thermal and QR
-reprints. Undated legacy tickets do not take a later draw's date.
+reprints. The sale time stays visible. The sale date is shown separately only
+when it differs from the draw date (or on undated legacy tickets).
+An Admin can select the current draw in Resultados during advance sales, even
+before its first ticket. Numbers entered in the open form stay local; publishing
+them is enabled at the scheduled close and still requires explicit confirmation
+with Guardar. Opening the form does not close sales.
 The previous day's tickets are not deleted: Archivos
 reads the `drawPeriods` interval using the same seller permissions. Devices
 must update before the Admin enables the calendar. Unscheduled legacy draws

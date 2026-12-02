@@ -32,11 +32,13 @@ import com.byrios.balotaspa.core.UserRole
 import com.byrios.balotaspa.core.calculateTicketPayoutForDraw
 import com.byrios.balotaspa.core.calculateTicketSalesForDraw
 import com.byrios.balotaspa.core.canRecordResults
+import com.byrios.balotaspa.core.currentDrawDay
 import com.byrios.balotaspa.core.getDrawPrizeCount
 import com.byrios.balotaspa.core.getDrawPrizeDigits
 import com.byrios.balotaspa.core.getEntriesForDraw
 import com.byrios.balotaspa.core.getNearestOpenDrawId
 import com.byrios.balotaspa.core.hasCompleteDrawResults
+import com.byrios.balotaspa.core.isPendingForResults
 import com.byrios.balotaspa.core.rememberMinuteTick
 import com.byrios.balotaspa.core.sortDrawsByActivity
 import com.byrios.balotaspa.core.sortDrawsChronologically
@@ -89,9 +91,14 @@ fun ResultsPage() {
         }
     }
 
-    val filteredDraws = remember(draws, tickets, clockTick) {
+    val drawsPendingResults = remember(draws, tickets, clockTick) {
+        sortDrawsChronologically(draws.filter { it.isPendingForResults(tickets) })
+    }
+
+    val filteredDraws = remember(draws, tickets, clockTick, isCEO) {
         val visible = draws.filter { draw ->
-            hasCompleteDrawResults(draw) || tickets.any { it.drawIds.contains(draw.id) }
+            hasCompleteDrawResults(draw) || tickets.any { it.drawIds.contains(draw.id) } ||
+                (isCEO && draw in drawsPendingResults)
         }
         sortDrawsByActivity(visible, nearestOpenId = getNearestOpenDrawId(draws.filter { it.isActive }))
     }
@@ -107,19 +114,10 @@ fun ResultsPage() {
         }
     }
 
-    val drawsPendingResults = remember(draws, tickets, clockTick) {
-        sortDrawsChronologically(
-            draws.filter { draw ->
-                draw.isActive && draw.canRecordResults() && !hasCompleteDrawResults(draw) &&
-                    (draw.drawType != "special" || tickets.any { it.drawIds.contains(draw.id) || it.drawId == draw.id })
-            },
-        )
-    }
-
     val selectedDraw: Draw? = draws.firstOrNull { it.id == selectedDrawId }
     val resultCount = selectedDraw?.let { getDrawPrizeCount(it) } ?: 3
 
-    var resultValues by remember(selectedDraw, resultCount) {
+    var resultValues by remember(selectedDraw, selectedDraw?.currentDrawDay(), resultCount) {
         mutableStateOf(List(resultCount) { index -> selectedDraw?.results?.getOrNull(index) ?: "" })
     }
     val focusRequesters = remember(selectedDraw, resultCount) { List(resultCount) { FocusRequester() } }
@@ -235,12 +233,13 @@ fun ResultsPage() {
                             filteredDraws.forEach { draw ->
                                 val financials = drawFinancials[draw.id]
                                 val prizesExceedSales = financials != null && financials.second > financials.first
+                                val hasResults = hasCompleteDrawResults(draw)
                                 ResultsDrawCard(
                                     draw = draw,
-                                    hasResults = hasCompleteDrawResults(draw),
+                                    hasResults = hasResults,
                                     prizesExceedSales = prizesExceedSales,
                                     selected = selectedDrawId == draw.id,
-                                    isCEO = isCEO && draw.canRecordResults(),
+                                    canEdit = isCEO && (if (hasResults) draw.canRecordResults() else draw in drawsPendingResults),
                                     onOpenEditor = {
                                         selectedDrawId = draw.id
                                         isResultEditorOpen = true
@@ -264,9 +263,11 @@ fun ResultsPage() {
         )
     }
 
-    if (isCEO && isResultEditorOpen && selectedDraw != null) {
+    if (isCEO && isResultEditorOpen && selectedDraw != null &&
+        (selectedDraw in drawsPendingResults || hasCompleteDrawResults(selectedDraw))) {
         ResultsEditorModal(
             draw = selectedDraw,
+            canPublish = selectedDraw.canRecordResults(),
             resultValues = resultValues,
             resultCount = resultCount,
             totalPieces = totalPieces,

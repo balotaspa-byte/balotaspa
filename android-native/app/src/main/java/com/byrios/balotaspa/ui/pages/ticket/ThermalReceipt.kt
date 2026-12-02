@@ -17,6 +17,7 @@ import com.byrios.balotaspa.core.jsNumberToString
 import com.byrios.balotaspa.core.normalizeTicketDrawEntries
 import com.byrios.balotaspa.print.PAPER_DOTS
 import com.byrios.balotaspa.ui.datedDrawName
+import com.byrios.balotaspa.ui.receiptSaleDate
 import com.byrios.balotaspa.ui.qrBitmap
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import java.text.Normalizer
@@ -112,7 +113,7 @@ private fun ticketColumns(left: String, right: String, width: Int): String {
 }
 
 private val EMBEDDED_TIME = Regex("\\b\\d{1,2}(?::\\d{2})?\\s*(?:AM|PM|MD|MN)\\b", RegexOption.IGNORE_CASE)
-private val HEADING_SEPARATORS = Regex("[|·()-]")
+private val HEADING_SEPARATORS = Regex("""[|·()]|(?<!\d)-|-(?!\d)""")
 
 private fun ticketDrawHeading(drawName: String, drawTime: String?): String {
     val cleanedName = ticketStrip(drawName.ifEmpty { "Sorteo" })
@@ -126,14 +127,15 @@ private fun ticketDrawHeading(drawName: String, drawTime: String?): String {
     return listOfNotNull(time, title).filter { it.isNotEmpty() }.joinToString(" ").ifEmpty { "Sorteo" }
 }
 
-private val ES_DATE: DateTimeFormatter = DateTimeFormatter.ofPattern("d/M/yyyy", Locale.forLanguageTag("es-ES"))
 private val ES_TIME: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss", Locale.forLanguageTag("es-ES"))
-
-private fun ticketLocalDate(timestamp: Long): String =
-    ES_DATE.format(Instant.ofEpochMilli(timestamp).atZone(ZoneId.systemDefault()))
 
 private fun ticketLocalTime(timestamp: Long): String =
     ES_TIME.format(Instant.ofEpochMilli(timestamp).atZone(ZoneId.systemDefault()))
+
+private fun ticketSaleLines(ticket: Ticket, width: Int): List<String> = listOfNotNull(
+    ticket.receiptSaleDate()?.let { "Fecha de venta: $it" },
+    "Hora de venta: ${ticketLocalTime(ticket.timestamp)}",
+).flatMap { ticketWrapText(it, width) }
 
 private fun Ticket.thermalDrawHeading(group: DrawEntryGroup, draws: List<Draw>): String {
     val draw = draws.firstOrNull { it.id == group.drawId }
@@ -149,8 +151,7 @@ internal fun formatTicketThermalReceipt(ticket: Ticket, draws: List<Draw>, paper
     lines += ticketCenter("BALOTASPA", width)
     lines += ticketCenter("COMPROBANTE DE VENTA", width)
     lines += "-".repeat(width)
-    lines += ticketWrapText("Fecha: ${ticketLocalDate(ticket.timestamp)}", width)
-    lines += ticketWrapText("Hora: ${ticketLocalTime(ticket.timestamp)}", width)
+    lines += ticketSaleLines(ticket, width)
     lines += ticketWrapText("Cliente: ${getCustomerDisplayName(ticket.customerName, ticket.sequenceNumber, ticket.id)}", width)
     lines += ticketWrapText("Vendedor: ${ticket.sellerName.ifEmpty { "N/A" }}", width)
     lines += "Ticket: ${ticket.id.take(12).uppercase(Locale.ROOT)}"
@@ -200,8 +201,7 @@ private fun ticketThermalBoldLines(ticket: Ticket, draws: List<Draw>, paperWidth
         ticketCenter("BALOTASPA", width),
         ticketCenter("COMPROBANTE DE VENTA", width),
     ) +
-        ticketWrapText("Fecha: ${ticketLocalDate(ticket.timestamp)}", width) +
-        ticketWrapText("Hora: ${ticketLocalTime(ticket.timestamp)}", width) +
+        ticketSaleLines(ticket, width) +
         ticketWrapText("Cliente: ${getCustomerDisplayName(ticket.customerName, ticket.sequenceNumber, ticket.id)}", width) +
         ticketWrapText("Vendedor: ${ticket.sellerName.ifEmpty { "N/A" }}", width) +
         listOf("Ticket: ${ticket.id.take(12).uppercase(Locale.ROOT)}")
@@ -252,9 +252,9 @@ private fun ticketImageWrap(value: String, maxChars: Int): List<String> {
 
 private fun ticketHeaderMetadata(ticket: Ticket, paperWidth: Int): List<String> {
     val columns = ticketReceiptColumns(paperWidth)
-    val dateTime = "${ticketLocalDate(ticket.timestamp)} ${ticketLocalTime(ticket.timestamp)}"
+    val dateTime = listOfNotNull(ticket.receiptSaleDate(), ticketLocalTime(ticket.timestamp)).joinToString(" ")
     return listOf("LOTERIA - COMPROBANTE") +
-        ticketImageWrap(dateTime, columns) +
+        ticketImageWrap("VENTA: $dateTime", columns) +
         ticketImageWrap("CLIENTE: ${getCustomerDisplayName(ticket.customerName, ticket.sequenceNumber, ticket.id)}", min(columns, 28)) +
         ticketImageWrap("VENDEDOR: ${ticket.sellerName.ifEmpty { "N/A" }}", min(columns, 28)) +
         listOf("TX: ${ticket.id.take(8).uppercase(Locale.ROOT)}")

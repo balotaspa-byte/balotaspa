@@ -11,6 +11,12 @@ fun Draw.currentDrawDay(today: Long = panamaDay()): Long? = scheduleDays?.firstO
 fun Draw.reportingDate(): String = currentDrawDay()?.let { LocalDate.ofEpochDay(it).toString() } ?: getBusinessDate()
 fun Ticket.reportingDate(): String = drawDay?.let { LocalDate.ofEpochDay(it).toString() } ?: getBusinessDate(timestamp)
 
+internal fun Draw.isPendingForResults(tickets: List<Ticket>, today: Long = panamaDay()): Boolean {
+    if (!isActive || hasCompleteDrawResults(this)) return false
+    if (scheduleDays != null) return currentDrawDay(today) != null
+    return !isSpecial || tickets.any { id in it.drawIds || it.drawId == id }
+}
+
 internal fun Draw.canRecordResults(now: Long = ServerTime.now()): Boolean =
     scheduleDays == null || (currentDrawDay(panamaDay(now)) == panamaDay(now) &&
         hasDrawClosedByTime(this, getCurrentTimeMinutes(now), panamaDay(now)))

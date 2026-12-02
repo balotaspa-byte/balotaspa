@@ -55,6 +55,7 @@ import com.byrios.balotaspa.ui.QrCodeImage
 import com.byrios.balotaspa.ui.Tracking
 import com.byrios.balotaspa.ui.Tw
 import com.byrios.balotaspa.ui.datedDrawName
+import com.byrios.balotaspa.ui.receiptSaleDate
 import com.byrios.balotaspa.ui.webText
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import java.time.Instant
@@ -81,7 +82,6 @@ internal object ReceiptColors {
     val rose700 = Color(0xFFBE123C)
 }
 
-private val RECEIPT_DATE: DateTimeFormatter = DateTimeFormatter.ofPattern("d/M/yyyy", Locale.forLanguageTag("es"))
 private val RECEIPT_TIME: DateTimeFormatter = DateTimeFormatter.ofPattern("h:mm:ss a", Locale.US)
 
 private fun receiptEntryTypeAbbr(type: GameType): String = when (type) {
@@ -166,9 +166,11 @@ internal fun TicketReceiptView(
                 Spacer(Modifier.height(4.dp))
                 Text("COMPROBANTE", style = webText(10.sp, FontWeight.Black, Tw.slate400, 0.2.em))
                 Spacer(Modifier.height(20.dp))
-                ReceiptLabelValue("FECHA:", RECEIPT_DATE.format(time))
-                Spacer(Modifier.height(8.dp))
-                ReceiptLabelValue("HORA:", RECEIPT_TIME.format(time))
+                ticket.receiptSaleDate()?.let {
+                    ReceiptLabelValue("FECHA DE VENTA:", it)
+                    Spacer(Modifier.height(8.dp))
+                }
+                ReceiptLabelValue("HORA DE VENTA:", RECEIPT_TIME.format(time))
             }
             Spacer(Modifier.width(16.dp))
             Box(

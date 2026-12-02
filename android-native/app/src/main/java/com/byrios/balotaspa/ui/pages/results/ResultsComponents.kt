@@ -50,6 +50,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import com.byrios.balotaspa.core.Draw
+import com.byrios.balotaspa.core.currentDrawDay
 import com.byrios.balotaspa.core.formatAMPM
 import com.byrios.balotaspa.core.formatCurrency
 import com.byrios.balotaspa.core.getDrawPrizeDigits
@@ -63,6 +64,7 @@ import com.byrios.balotaspa.ui.TwSize
 import com.byrios.balotaspa.ui.WebButton
 import com.byrios.balotaspa.ui.WebClickable
 import com.byrios.balotaspa.ui.WebModal
+import com.byrios.balotaspa.ui.formatDrawDay
 import com.byrios.balotaspa.ui.webText
 import com.composables.icons.lucide.R as LR
 
@@ -123,12 +125,11 @@ internal fun ResultsDrawCard(
     hasResults: Boolean,
     prizesExceedSales: Boolean,
     selected: Boolean,
-    isCEO: Boolean,
+    canEdit: Boolean,
     onOpenEditor: () -> Unit,
     onDelete: () -> Unit,
 ) {
     val shape = RoundedCornerShape(12.dp)
-    val canEnterResults = isCEO && !hasResults
     val background = if (prizesExceedSales) ResultsRed700 else Brand.cardBg
     val border = when {
         prizesExceedSales -> Tw.red400
@@ -143,7 +144,7 @@ internal fun ResultsDrawCard(
             .background(background)
             .border(1.dp, border, shape)
             .padding(12.dp),
-        enabled = canEnterResults,
+        enabled = canEdit && !hasResults,
         pressedScale = 1f,
         onClick = onOpenEditor,
     ) {
@@ -189,7 +190,7 @@ internal fun ResultsDrawCard(
                             }
                         }
                     }
-                    if (isCEO) {
+                    if (canEdit) {
                         Spacer(Modifier.width(6.dp))
                         ResultsSmallIconButton(
                             icon = LR.drawable.lucide_ic_pen,
@@ -233,6 +234,7 @@ private fun resultsPositionColor(index: Int): Color = when (index) {
 @Composable
 internal fun ResultsEditorModal(
     draw: Draw,
+    canPublish: Boolean,
     resultValues: List<String>,
     resultCount: Int,
     totalPieces: Double,
@@ -260,7 +262,7 @@ internal fun ResultsEditorModal(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             ResultsEditorHeader(draw, totalPieces, stats.utility < 0, onClose)
-            ResultsEditorInputs(draw, resultValues, resultCount, focusRequesters, onValueChange, onSave, onDelete)
+            ResultsEditorInputs(draw, canPublish, resultValues, resultCount, focusRequesters, onValueChange, onSave, onDelete)
             ResultsStatsGrid(stats)
         }
     }
@@ -305,6 +307,7 @@ private fun ResultsEditorHeader(draw: Draw, totalPieces: Double, negative: Boole
 @Composable
 private fun ResultsEditorInputs(
     draw: Draw,
+    canPublish: Boolean,
     resultValues: List<String>,
     resultCount: Int,
     focusRequesters: List<FocusRequester>,
@@ -352,11 +355,19 @@ private fun ResultsEditorInputs(
             }
         }
         Spacer(Modifier.height(16.dp))
+        if (!canPublish) {
+            val date = draw.currentDrawDay()?.let { " del ${formatDrawDay(it)}" }.orEmpty()
+            Text(
+                "Guardar se habilita al cierre del sorteo$date. Si sales antes de guardar, se descartan los números.",
+                style = webText(TwSize.xs, FontWeight.Bold, Tw.slate300),
+            )
+            Spacer(Modifier.height(8.dp))
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             WebButton(
                 text = if (draw.results != null) "Actualizar" else "Guardar",
                 onClick = onSave,
-                enabled = canSave,
+                enabled = canPublish && canSave,
                 modifier = Modifier.weight(1f),
                 height = 40.dp,
                 background = Color.White,
@@ -365,7 +376,7 @@ private fun ResultsEditorInputs(
                 icon = LR.drawable.lucide_ic_save,
                 iconSize = 14.dp,
             )
-            if (draw.results != null) {
+            if (draw.results != null && canPublish) {
                 val deleteShape = RoundedCornerShape(12.dp)
                 WebClickable(
                     modifier = Modifier
