@@ -32,7 +32,9 @@ they can sell and edit/delete their own single-draw tickets while that occurrenc
 They can update only their own name and PIN, not their role or commission.
 Draws, results and operational prices are readable for selling and calculating
 their prizes, but only Admin can change them. Native Reportes offers Global,
-Chances and Excedentes. Expand a draw and select Excedentes to see or share
+Chances and Excedentes. An individual report shows active draws with zero sales
+even before that user's first ticket; the global report lists only draws with sales.
+Expand a draw and select Excedentes to see or share
 excess by text, image or PDF. Sellers only
 count their own sales. Their individual threshold takes precedence over the
 draw default; without either, the tab stays visible but there is no excess.

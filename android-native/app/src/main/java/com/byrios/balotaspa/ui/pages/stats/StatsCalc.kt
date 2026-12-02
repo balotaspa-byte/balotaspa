@@ -9,9 +9,35 @@ import com.byrios.balotaspa.core.calculateEntryPrize
 import com.byrios.balotaspa.core.calculateTicketPayoutForDraw
 import com.byrios.balotaspa.core.calculateTicketSalesForDraw
 import com.byrios.balotaspa.core.getEntriesForDraw
+import com.byrios.balotaspa.core.getNearestOpenDrawId
 import com.byrios.balotaspa.core.hasCompleteDrawResults
 import com.byrios.balotaspa.core.piecesWithoutExcess
+import com.byrios.balotaspa.core.sortDrawsByActivity
 import com.byrios.balotaspa.core.toFixed2
+
+internal data class StatsActiveDraw(val draw: Draw, val tickets: List<Ticket>)
+
+internal fun statsDrawsForReport(draws: List<Draw>, tickets: List<Ticket>, nowMinutes: Int, isGlobal: Boolean): List<StatsActiveDraw> {
+    val active = draws.mapNotNull { draw ->
+        val drawTickets = tickets.filter { draw.id in it.drawIds }
+        val soldAmount = toFixed2(drawTickets.sumOf { calculateTicketSalesForDraw(it, draw.id) })
+        if (soldAmount > 0 || (!isGlobal && draw.isActive)) StatsActiveDraw(draw, drawTickets) else null
+    }
+    val byDrawId = active.associateBy { it.draw.id }
+    val ordered = sortDrawsByActivity(
+        active.map { it.draw },
+        nowMinutes,
+        getNearestOpenDrawId(draws.filter { it.isActive }, nowMinutes),
+    ).mapNotNull { byDrawId[it.id] }
+    fun lastActivity(item: StatsActiveDraw): Long = item.tickets.maxOfOrNull { it.timestamp }?.coerceAtLeast(0L) ?: 0L
+    val byRecent = active.sortedByDescending { lastActivity(it) }
+    val latestTicket = byRecent.firstOrNull()?.tickets?.maxByOrNull { it.timestamp }
+    val latestIds = latestTicket?.drawIds?.toSet() ?: emptySet()
+    val pinned = byRecent.filter { it.draw.id in latestIds }.toMutableList()
+    byRecent.forEach { item -> if (pinned.size < 2 && item !in pinned) pinned.add(item) }
+    val pinnedIds = pinned.map { it.draw.id }.toSet()
+    return pinned + ordered.filter { it.draw.id !in pinnedIds }
+}
 
 /** Aggregated PALÉ / BILLETE combination (web `combinationsMap` entry with `quantity`). */
 internal data class StatsCombination(

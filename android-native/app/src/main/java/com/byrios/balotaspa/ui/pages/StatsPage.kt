@@ -30,15 +30,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import com.byrios.balotaspa.core.Draw
-import com.byrios.balotaspa.core.Ticket
 import com.byrios.balotaspa.core.UserRole
-import com.byrios.balotaspa.core.calculateTicketSalesForDraw
 import com.byrios.balotaspa.core.getCurrentTimeMinutes
-import com.byrios.balotaspa.core.getNearestOpenDrawId
 import com.byrios.balotaspa.core.rememberMinuteTick
-import com.byrios.balotaspa.core.sortDrawsByActivity
-import com.byrios.balotaspa.core.toFixed2
 import com.byrios.balotaspa.ui.Brand
 import com.byrios.balotaspa.ui.LIcon
 import com.byrios.balotaspa.ui.LocalStore
@@ -53,11 +47,10 @@ import com.byrios.balotaspa.ui.pages.reports.reportPieces
 import com.byrios.balotaspa.ui.pages.stats.STATS_SCOPE_MINE
 import com.byrios.balotaspa.ui.pages.stats.StatsDrawCard
 import com.byrios.balotaspa.ui.pages.stats.resolveStatsScope
+import com.byrios.balotaspa.ui.pages.stats.statsDrawsForReport
 import com.byrios.balotaspa.ui.pages.stats.statsScopeOptions
 import com.byrios.balotaspa.ui.webText
 import com.composables.icons.lucide.R as LR
-
-private data class StatsActiveDraw(val draw: Draw, val tickets: List<Ticket>)
 
 /**
  * Port of StatsDashboard.tsx (Reportes). El Admin elige de quién son las ventas (todos, las suyas o un usuario) y,
@@ -81,25 +74,7 @@ fun StatsPage() {
 
     val nowMinutes = remember(clockTick) { getCurrentTimeMinutes() }
     val drawStats = remember(tickets, draws, nowMinutes, reportScope.isGlobal) {
-        val active = draws.mapNotNull { draw ->
-            val drawTickets = tickets.filter { draw.id in it.drawIds }
-            val soldAmount = toFixed2(drawTickets.sumOf { calculateTicketSalesForDraw(it, draw.id) })
-            if (soldAmount > 0 || (!reportScope.isGlobal && draw.isActive)) StatsActiveDraw(draw, drawTickets) else null
-        }
-        val byDrawId = active.associateBy { it.draw.id }
-        val ordered = sortDrawsByActivity(
-            active.map { it.draw },
-            nowMinutes,
-            getNearestOpenDrawId(draws.filter { it.isActive }, nowMinutes),
-        ).mapNotNull { byDrawId[it.id] }
-        fun lastActivity(item: StatsActiveDraw): Long = item.tickets.maxOfOrNull { it.timestamp }?.coerceAtLeast(0L) ?: 0L
-        val byRecent = active.sortedByDescending { lastActivity(it) }
-        val latestTicket = byRecent.firstOrNull()?.tickets?.reduce { best, ticket -> if (ticket.timestamp > best.timestamp) ticket else best }
-        val latestIds = latestTicket?.drawIds?.toSet() ?: emptySet()
-        val pinned = byRecent.filter { it.draw.id in latestIds }.toMutableList()
-        byRecent.forEach { item -> if (pinned.size < 2 && item !in pinned) pinned.add(item) }
-        val pinnedIds = pinned.map { it.draw.id }.toSet()
-        pinned + ordered.filter { it.draw.id !in pinnedIds }
+        statsDrawsForReport(draws, tickets, nowMinutes, reportScope.isGlobal)
     }
 
     Box(Modifier.fillMaxSize().background(Brand.darkBg)) {

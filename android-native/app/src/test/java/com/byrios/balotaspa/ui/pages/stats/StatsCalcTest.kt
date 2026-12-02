@@ -29,6 +29,23 @@ class StatsCalcTest {
     )
 
     @Test
+    fun activeDrawWithNoSalesInTheSelectedScopeCanBeDisplayed() {
+        val openDraw = Draw(id = "d1", isActive = true)
+        val seller = AppUser(id = "ana", name = "Ana", username = "ana", role = UserRole.VENDEDOR)
+        val mine = resolveStatsScope(STATS_SCOPE_MINE, seller, emptyList())
+        val otherSale = ticket("other-sale", chance("07", 3.0)).copy(userId = "luis")
+        val mineOnly = listOf(otherSale).filter(mine::includes)
+        val report = statsDrawsForReport(listOf(openDraw), mineOnly, 600, mine.isGlobal)
+        assertEquals(listOf(StatsActiveDraw(openDraw, emptyList())), report)
+        assertEquals(0.0, statsComputeDrawData(openDraw, report.single().tickets, settings).totalSoldMoney, 0.0)
+        assertTrue(statsDrawsForReport(listOf(openDraw), emptyList(), 600, isGlobal = true).isEmpty())
+
+        val ownSale = ticket("own-sale", chance("08", 2.0)).copy(userId = seller.id)
+        val withSales = listOf(otherSale, ownSale).filter(mine::includes)
+        assertEquals(listOf(ownSale), statsDrawsForReport(listOf(openDraw), withSales, 600, mine.isGlobal).single().tickets)
+    }
+
+    @Test
     fun sellersGetOnlyTheirOwnExcessEvenWithoutAPersonalThreshold() {
         val sharedDraw = drawFromMap("d1", mapOf("reportExcessThreshold" to 10L))!!
         val ana = AppUser(id = "a", name = "Ana", username = "ana", role = UserRole.VENDEDOR)
