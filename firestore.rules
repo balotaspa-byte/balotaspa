@@ -1,11 +1,15 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
+    function profileAllowsAccess(p) {
+      return p.role in ['CEO', 'VENDEDOR'] && p.status == 'active'
+        && p.get('passwordChangeRequired', false) == false
+        && (p.get('passwordValidAfter', 0) == 0 || request.auth.token.auth_time >= p.passwordValidAfter);
+    }
+
     function isActiveUser() {
       return request.auth != null
-        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
-        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role in ['CEO', 'VENDEDOR']
-        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status == 'active';
+        && profileAllowsAccess(get(/databases/$(database)/documents/users/$(request.auth.uid)).data);
     }
 
     function isActiveAdmin() {
@@ -39,13 +43,63 @@ service cloud.firestore {
           math.floor((request.time.toMillis() - 25200000) / 86400000);
     }
 
-    function openDraw(drawId) {
+    function currentIndex(days, today) {
+      return days.size() > 0 && days[0] >= today ? 0
+        : days.size() > 1 && days[1] >= today ? 1
+        : days.size() > 2 && days[2] >= today ? 2
+        : days.size() > 3 && days[3] >= today ? 3
+        : days.size() > 4 && days[4] >= today ? 4 : -1;
+    }
+
+    function midnight(day) {
+      return day * 86400000 + 18000000;
+    }
+
+    function validCalendar(draw) {
+      let days = draw.scheduleDays;
+      return days is list && days.size() >= 1 && days.size() <= 5 && days[0] is int
+        && (days.size() < 2 || (days[1] is int && days[0] < days[1]))
+        && (days.size() < 3 || (days[2] is int && days[1] < days[2]))
+        && (days.size() < 4 || (days[3] is int && days[2] < days[3]))
+        && (days.size() < 5 || (days[4] is int && days[3] < days[4]))
+        && draw.scheduleStart is int && draw.scheduleStart < midnight(days[0] + 1)
+        && draw.closeTimeSort is int && draw.closeTimeSort >= 0 && draw.closeTimeSort < 1440;
+    }
+
+    function calendarResults(draw, old, id) {
+      let now = request.time.toMillis();
+      let today = int(math.floor((now - 18000000) / 86400000));
+      let removed = !('results' in draw) && !('resultDay' in draw);
+      return !draw.diff(old).affectedKeys().hasAny(['results', 'resultDay', 'resultsEnteredAt'])
+        || (removed && old.get('resultDay', -1) < today)
+        || (today in draw.scheduleDays && now >= midnight(today) + draw.closeTimeSort * 60000
+          && (removed || (draw.resultDay == today && draw.results is list))
+          && getAfter(/databases/$(database)/documents/drawPeriods/$(string(today))).data.drawId == id
+          && getAfter(/databases/$(database)/documents/drawPeriods/$(string(today))).data.get('results', null) == draw.get('results', null));
+    }
+
+    function scheduledSale(draw, data, allowLegacy) {
+      let days = draw.scheduleDays;
+      let now = request.time.toMillis();
+      let i = currentIndex(days, math.floor((now - 18000000) / 86400000));
+      return i >= 0 && data.timestamp is int
+        && (data.get('drawDay', -1) == days[i] || (allowLegacy && i == 0 && !('drawDay' in data)))
+        && data.timestamp >= (i == 0 ? draw.scheduleStart : midnight(days[i - 1] + 1))
+        && data.timestamp < midnight(days[i] + 1)
+        && now < midnight(days[i]) + draw.closeTimeSort * 60000
+        && (draw.get('resultDay', null) != days[i] || draw.get('results', []).size() == 0);
+    }
+
+    function openDraw(data, allowLegacy) {
+      let drawId = data.drawIds[0];
       let draw = get(/databases/$(database)/documents/draws/$(drawId)).data;
       let nowMinutes = (request.time.hours() * 60 + request.time.minutes() + 1140) % 1440;
       let close = draw.get('closeTimeSort', null);
       return draw.isActive == true && draw.get('drawType', 'normal') != 'special'
-        && (draw.get('results', null) == null || draw.results.size() == 0 || staleResults(draw))
-        && (close == null || (nowMinutes + 1320) % 1440 < (close + 1320) % 1440);
+        && ('scheduleDays' in draw ? scheduledSale(draw, data, allowLegacy)
+          : (!('drawDay' in data) && sameBusinessDay(data.timestamp)
+            && (draw.get('results', null) == null || draw.results.size() == 0 || staleResults(draw))
+            && (close == null || (nowMinutes + 1320) % 1440 < (close + 1320) % 1440)));
     }
 
     // Venta de chance de un solo sorteo abierto del día comercial actual, sin premios. Igual para Admin y Vendedor.
@@ -62,7 +116,7 @@ service cloud.firestore {
         && validCommission(data)
         && data.get('totalPrize', 0) == 0 && data.get('isPaid', false) == false
         && data.hasResults == false && data.isWinner == false
-        && sameBusinessDay(data.timestamp) && openDraw(data.drawId);
+        && openDraw(data, false);
     }
 
     function validCommission(data) {
@@ -84,6 +138,7 @@ service cloud.firestore {
       return (isActiveAdmin() || owns(old)) && saleTicket(data, ticketId)
         && data.userId == old.userId
         && data.timestamp == old.timestamp
+        && (!('drawDay' in old) || data.get('drawDay', null) == old.drawDay)
         && data.drawIds == old.drawIds
         && data.get('sellerId', null) == old.get('sellerId', null)
         && data.get('sellerName', null) == old.get('sellerName', null)
@@ -116,24 +171,38 @@ service cloud.firestore {
       // El perfil propio se puede leer incluso inactivo para explicar el cierre de sesión.
       allow get: if request.auth != null && (request.auth.uid == uid || isActiveAdmin());
       allow list: if isActiveAdmin();
-      allow create: if isActiveAdmin() && validProfile(request.resource.data);
-      allow update: if (isActiveAdmin() && validProfile(request.resource.data))
+      // Solo las funciones privilegiadas pueden alterar los campos de recuperación.
+      allow create: if isActiveAdmin() && validProfile(request.resource.data)
+        && !request.resource.data.keys().hasAny(['passwordChangeRequired', 'passwordValidAfter', 'passwordResetLockUntil']);
+      allow update: if (isActiveAdmin() && validProfile(request.resource.data)
+          && (resource.data.get('passwordChangeRequired', false) == false || request.resource.data.role == resource.data.role)
+          && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['passwordChangeRequired', 'passwordValidAfter', 'passwordResetLockUntil']))
         || (isActiveUser() && request.auth.uid == uid
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'pin'])
           && request.resource.data.name is string && request.resource.data.name.size() > 0
           && request.resource.data.get('pin', '').matches('^[0-9]{4,6}$'));
-      allow delete: if isActiveAdmin();
+      allow delete: if isActiveAdmin() && resource.data.get('passwordChangeRequired', false) == false;
     }
 
     match /draws/{drawId} {
       allow read: if isActiveUser();
-      allow create, update: if isActiveAdmin()
+      allow create: if isActiveAdmin() && (!('scheduleDays' in request.resource.data) || validCalendar(request.resource.data))
+        && !request.resource.data.keys().hasAny(['excessBaseline', 'excessThreshold']);
+      allow update: if isActiveAdmin()
+        && (!('scheduleDays' in request.resource.data) ? !('scheduleDays' in resource.data)
+          : (validCalendar(request.resource.data) && calendarResults(request.resource.data, resource.data, drawId)))
         && !request.resource.data.keys().hasAny(['excessBaseline', 'excessThreshold']);
       allow delete: if isActiveAdmin();
     }
 
     match /drawAdminSettings/{drawId} {
       allow read, write: if isActiveAdmin();
+    }
+
+    // Calendar metadata only. Tickets remain in their original, owner-scoped collection.
+    match /drawPeriods/{periodId} {
+      allow read: if isActiveUser();
+      allow write: if isActiveAdmin();
     }
 
     match /gameSettings/{settingId} {
@@ -149,8 +218,7 @@ service cloud.firestore {
       allow update: if editedSale(request.resource.data, resource.data, ticketId)
         || adminTicketMaintenance(request.resource.data, resource.data);
       allow delete: if (isActiveAdmin() || owns(resource.data))
-        && resource.data.drawIds.size() == 1 && sameBusinessDay(resource.data.timestamp)
-        && openDraw(resource.data.drawIds[0]);
+        && resource.data.drawIds.size() == 1 && openDraw(resource.data, true);
     }
 
     match /archiveRecords/{id} {

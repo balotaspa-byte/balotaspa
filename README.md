@@ -28,11 +28,12 @@ package suffix `.nativepreview` distinguishes the installation, not the database
 
 There are two native profiles: Admin (stored as `CEO`) and Vendedor (stored as
 `VENDEDOR`). Active sellers can read their own profile, tickets and archives;
-they can sell and edit/delete their own open, current-day, single-draw tickets.
+they can sell and edit/delete their own single-draw tickets while that occurrence is open.
 They can update only their own name and PIN, not their role or commission.
 Draws, results and operational prices are readable for selling and calculating
-their prizes, but only Admin can change them. In Reportes, expand a draw and
-select Excedentes to see or share excess by text, image or PDF. Sellers only
+their prizes, but only Admin can change them. Native Reportes offers Global,
+Chances and Excedentes. Expand a draw and select Excedentes to see or share
+excess by text, image or PDF. Sellers only
 count their own sales. Their individual threshold takes precedence over the
 draw default; without either, the tab stays visible but there is no excess.
 The default is read with the draw, without any extra seller queries. The first
@@ -40,6 +41,55 @@ Admin session on 0.3.1 migrates existing defaults; sales baselines remain in
 the Admin-only `drawAdminSettings` collection.
 The account profile is verified with the server at login, and role/account
 changes clear previously loaded data.
+
+### Recuperar la cuenta de un vendedor
+
+En **Ajustes › Usuarios › Restablecer contraseña**, un Admin activo confirma su
+PIN y la identidad del vendedor. Solo se permite recuperar a otro vendedor
+activo, nunca al propio Admin, otro Admin o una cuenta sin perfil. Si el servidor
+confirma el cambio, muestra **una sola vez** un código privado aleatorio de 128
+bits, válido durante 15 minutos. Entrégalo en privado al vendedor: en la pantalla
+de acceso escribe su usuario y `123456`, elige **Usar contraseña temporal** e
+introduce el código y una contraseña nueva. Después inicia sesión normalmente.
+Un segundo restablecimiento invalida el código anterior.
+
+`123456` es el valor visible del flujo, **no una contraseña compartida válida
+en Firebase Auth**. El servidor sustituye la contraseña anterior por un secreto
+aleatorio no entregado a nadie y, solo al canjear el código, instala la nueva
+contraseña en Auth. El código solo se guarda como hash en una colección privada;
+ni códigos ni contraseñas se guardan legibles en Firestore, preferencias o logs.
+Las reglas impiden leer o modificar datos de negocio mientras la cuenta espera
+el cambio, y rechazan sesiones anteriores incluso después del cambio. Un fallo
+entre Auth y Firestore deja la cuenta bloqueada; si no hay confirmación, el
+Admin puede repetir el restablecimiento tras tres minutos.
+
+**Estado de Spark:** no hay funciones desplegadas. El APK llama exclusivamente a
+`resetUserPassword` y `completeTemporaryPasswordChange` de Firebase (`us-central1`);
+si faltan, mostrará el motivo y no anunciará éxito. No hay servidor local, correo
+simulado, credenciales IAM en el APK ni cambios de facturación. Antes de activar,
+el responsable debe publicar las reglas de acceso y autorizar explícitamente un
+entorno Firebase que permita desplegar esas dos funciones (Cloud Functions
+requiere Blaze). Verificar por separado permisos y registros del backend; no
+registrar cuerpos de solicitudes/respuestas. **No desplegar `functions` en bloque**:
+los otros callables heredados, entre ellos `createNewUser`, no forman parte del
+flujo autorizado. Prueba aislada del backend: `node --test functions/passwordRecovery.test.cjs`;
+las reglas se prueban con `npm run test:rules`.
+
+In native Configuración › Sorteos, Admin can set one to five distinct Panama
+dates starting today for the same draw. The date in progress stays locked;
+later dates can be added, changed or removed.
+Sales, history, commissions, limits, results and reports stay
+together across intervening midnights. Sales close at the configured time on
+the draw date; everything remains visible until midnight in Panama (UTC−5).
+At midnight the completed occurrence moves to Archivos, even with no Admin
+online. The next date starts empty; without a next date sales stay closed.
+Tickets show their saved draw date (`drawDay`, displayed as `DD/MM/YYYY`) beside
+the draw name on screen, in shared images and PDFs, and in thermal and QR
+reprints. Undated legacy tickets do not take a later draw's date.
+The previous day's tickets are not deleted: Archivos
+reads the `drawPeriods` interval using the same seller permissions. Devices
+must update before the Admin enables the calendar. Unscheduled legacy draws
+continue using the original business day (02:00 Panama).
 
 When a draw closes (closing time reached, results entered or draw deactivated),
 nobody, Admin included, can register, edit or delete its sales. The confirmation
@@ -49,7 +99,7 @@ are saved or removed) and commission recalculations; those writes cannot change
 the total, draw, play count or subtotal, customer, seller, time or sequence.
 
 Sale limits (native APK only; the web app does not enforce them) are measured in
-chance pieces per draw and business day; 0 or empty means no limit. Admin sets
+chance pieces per draw occurrence (business day for legacy draws); 0 or empty means no limit. Admin sets
 them in Configuración › Límites: "Por vendedor" is each user's default quota
 (Admin included) and "General" caps the sum of everyone's sales. A per-user
 limit in Configuración › Usuarios replaces the default (empty = use default,

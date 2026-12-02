@@ -125,7 +125,7 @@ private fun isValidDrawSnapshot(value: Any?, drawId: String): Boolean {
  * Port of scannedTicket.ts `resolveScannedTicket`. [live] is `tickets/{id}`, [archives] the matching
  * `archiveRecords` documents and [today] the current business date. Throws [StoreException].
  */
-fun resolveScannedTicket(ticketId: String, live: DocumentData?, archives: List<DocumentData>, today: String): ScannedTicket {
+fun resolveScannedTicket(ticketId: String, live: DocumentData?, archives: List<DocumentData>, today: String, calendarDay: Long = panamaDay()): ScannedTicket {
     val matches = listOfNotNull(live) + archives
     if (matches.isEmpty()) {
         throw StoreException("No se encontró el ticket. Los tickets se eliminan después de 90 días cuando está activa la función de archivo.")
@@ -160,7 +160,7 @@ fun resolveScannedTicket(ticketId: String, live: DocumentData?, archives: List<D
 
     if (!isArchive) {
         val ticket = ticketFromMap(ticketId, data) ?: throw StoreException(invalidRecord)
-        return ScannedTicket(ticket = ticket, useStoredPrizes = businessDate < today)
+        return ScannedTicket(ticket = ticket, useStoredPrizes = ticket.drawDay?.let { it < calendarDay } ?: (businessDate < today))
     }
 
     val recordGroups = record["drawEntries"]

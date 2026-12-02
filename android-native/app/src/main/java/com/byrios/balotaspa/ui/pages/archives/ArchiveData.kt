@@ -9,6 +9,7 @@ import com.byrios.balotaspa.core.millisOf
 import com.byrios.balotaspa.core.ticketFromMap
 import com.byrios.balotaspa.core.toFixed2
 import com.google.firebase.firestore.DocumentSnapshot
+import java.time.LocalDate
 
 internal data class ArchiveDayTotals(
     val totalSales: Double,
@@ -157,6 +158,7 @@ internal fun archiveRecordFromSnapshot(doc: DocumentSnapshot): ArchiveRecord? {
 /** Port of createArchivedTicket in ArchivePage.tsx. */
 internal fun archiveCreateTicket(record: ArchiveRecord): Ticket = record.ticketSnapshot.copy(
     id = record.ticketId,
+    drawDay = record.ticketSnapshot.drawDay ?: runCatching { LocalDate.parse(record.businessDate).toEpochDay() }.getOrNull(),
     drawIds = record.drawEntries.map { it.drawId },
     drawNames = record.drawEntries.map { it.drawName },
     drawId = record.drawEntries.firstOrNull()?.drawId ?: record.ticketSnapshot.drawIds.firstOrNull(),

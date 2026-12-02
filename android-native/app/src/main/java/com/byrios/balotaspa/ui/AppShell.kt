@@ -97,6 +97,7 @@ fun BalotasApp(store: AppStore, printer: PrinterManager, updater: AppUpdater) {
         Box(Modifier.fillMaxSize().background(Brand.darkBg)) {
             when {
                 store.authLoading -> LoadingScreen()
+                store.pendingPasswordEmail != null -> key(store.pendingPasswordEmail) { TemporaryPasswordScreen(store) }
                 store.currentUser == null -> LoginScreen(store)
                 else -> key(store.currentUser?.id, store.currentUser?.role) { MainShell(store) }
             }
@@ -251,6 +252,8 @@ private fun LoginScreen(store: AppStore) {
                 contentColor = Tw.violet950,
                 weight = FontWeight.Bold,
             )
+            Spacer(Modifier.height(8.dp))
+            WebButton("Usar contraseña temporal", { store.beginTemporaryPasswordChange(username, password) }, Modifier.fillMaxWidth())
         }
     }
 }
@@ -402,16 +405,18 @@ private fun MainShell(store: AppStore) {
         Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
             GlobalHeader(store) { sidebarOpen = true }
             Box(Modifier.weight(1f).fillMaxWidth()) {
-                when (store.currentPage) {
-                    Page.SALES -> SalesPage()
-                    Page.HISTORY -> HistoryPage()
-                    Page.STATS -> StatsPage()
-                    Page.RESULTS -> ResultsPage()
-                    Page.SETTINGS -> SettingsPage()
-                    Page.WINNERS -> WinnersPage()
-                    Page.SETTLEMENT -> SettlementPage()
-                    Page.DASHBOARD -> DashboardPage()
-                    Page.ARCHIVES -> ArchivePage()
+                key(if (store.currentPage == Page.SETTINGS) null else store.activeDrawDay) {
+                    when (store.currentPage) {
+                        Page.SALES -> SalesPage()
+                        Page.HISTORY -> HistoryPage()
+                        Page.STATS -> StatsPage()
+                        Page.RESULTS -> ResultsPage()
+                        Page.SETTINGS -> SettingsPage()
+                        Page.WINNERS -> WinnersPage()
+                        Page.SETTLEMENT -> SettlementPage()
+                        Page.DASHBOARD -> DashboardPage()
+                        Page.ARCHIVES -> ArchivePage()
+                    }
                 }
             }
             BottomNav(store.currentPage) { store.currentPage = it }

@@ -30,7 +30,6 @@ import com.byrios.balotaspa.core.calculateTicketPayoutForDraw
 import com.byrios.balotaspa.core.calculateTicketSalesForDraw
 import com.byrios.balotaspa.core.formatAMPM
 import com.byrios.balotaspa.core.formatCurrency
-import com.byrios.balotaspa.core.getBusinessDate
 import com.byrios.balotaspa.core.hasCompleteDrawResults
 import com.byrios.balotaspa.ui.Tracking
 import com.byrios.balotaspa.ui.Tw
@@ -62,7 +61,6 @@ internal fun dashboardComputeData(
     settings: AppSettings,
     scopeUserId: String?,
 ): DashboardData {
-    val today = getBusinessDate()
     val bySeller = LinkedHashMap<String, DashboardRow>()
     val byDraw = LinkedHashMap<String, DashboardRow>()
     var sales = 0.0
@@ -71,7 +69,6 @@ internal fun dashboardComputeData(
     var ticketCount = 0
 
     tickets.forEach { ticket ->
-        if (getBusinessDate(ticket.timestamp) != today) return@forEach
         if (scopeUserId != null && ticket.userId != scopeUserId) return@forEach
         val sellerId = ticket.userId?.takeIf { it.isNotEmpty() } ?: ticket.sellerId?.takeIf { it.isNotEmpty() } ?: "unknown"
         val sellerName = users.firstOrNull { it.id == ticket.userId }?.name?.takeIf { it.isNotEmpty() }

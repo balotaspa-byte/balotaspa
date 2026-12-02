@@ -87,7 +87,7 @@ fun DashboardPage() {
     }
     val captureController = rememberCaptureController()
     var isSharing by remember { mutableStateOf(false) }
-    val date = getBusinessDate()
+    val date = store.activeDrawDay?.let { java.time.LocalDate.ofEpochDay(it).toString() } ?: getBusinessDate()
     val time = remember(tick) {
         val now = LocalTime.now()
         formatAMPM("${now.hour.toString().padStart(2, '0')}:${now.minute.toString().padStart(2, '0')}")
@@ -258,7 +258,7 @@ fun DashboardPage() {
                     Spacer(Modifier.width(8.dp))
                     val count = data.sellers.size
                     Text(
-                        "$count ${if (count == 1) "usuario ha vendido" else "usuarios han vendido"} hoy".uppercase(),
+                        "$count ${if (count == 1) "usuario ha vendido" else "usuarios han vendido"} en este sorteo".uppercase(),
                         style = webText(TwSize.x10, FontWeight.Black, Tw.slate300, Tracking.widest),
                     )
                 }
@@ -302,7 +302,7 @@ private fun DashboardRanking(title: String, rows: List<DashboardRow>) {
         )
         if (rows.isEmpty()) {
             Text(
-                "Aún no hay ventas hoy.",
+                "Aún no hay ventas en este sorteo.",
                 style = webText(TwSize.xs, FontWeight.Bold, Tw.slate500),
                 textAlign = TextAlign.Center,
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 16.dp),

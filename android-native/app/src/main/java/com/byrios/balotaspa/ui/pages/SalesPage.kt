@@ -71,6 +71,7 @@ import com.byrios.balotaspa.core.generateId
 import com.byrios.balotaspa.core.getCurrentTimeMinutes
 import com.byrios.balotaspa.core.getCustomerDisplayName
 import com.byrios.balotaspa.core.getDrawStatus
+import com.byrios.balotaspa.core.currentDrawDay
 import com.byrios.balotaspa.core.isRegularDraw
 import com.byrios.balotaspa.core.jsNumberToString
 import com.byrios.balotaspa.core.jsParseInt
@@ -143,11 +144,7 @@ fun SalesPage() {
 
     val activeDraws = remember(draws, clockTick) {
         val now = getCurrentTimeMinutes()
-        if (now < 5) {
-            emptyList()
-        } else {
-            sortDrawsByTime(draws.filter { it.isActive && isRegularDraw(it) && getDrawStatus(it) == DrawStatus.OPEN })
-        }
+        sortDrawsByTime(draws.filter { (it.scheduleDays != null || now >= 5) && it.isActive && isRegularDraw(it) && getDrawStatus(it) == DrawStatus.OPEN })
     }
 
     val editingDrawId = store.editingDrawIds?.singleOrNull()
@@ -180,7 +177,7 @@ fun SalesPage() {
     val price = salesResolvePrice(chancePrices, selectedPriceId)
     val currentPricePerUnit = price?.value ?: settings.pricePerTime
 
-    LaunchedEffect(mainDraw?.id, settings.saleLimits.shared, store.resumeTick) {
+    LaunchedEffect(mainDraw?.id, mainDraw?.currentDrawDay(), settings.saleLimits.shared, store.resumeTick) {
         mainDraw?.id?.let { store.refreshSharedSaleCounter(it) }
     }
 

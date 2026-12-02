@@ -6,6 +6,7 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
 import com.byrios.balotaspa.core.Draw
+import com.byrios.balotaspa.core.DrawEntryGroup
 import com.byrios.balotaspa.core.GameType
 import com.byrios.balotaspa.core.Ticket
 import com.byrios.balotaspa.core.formatAMPM
@@ -15,6 +16,7 @@ import com.byrios.balotaspa.core.getCustomerDisplayName
 import com.byrios.balotaspa.core.jsNumberToString
 import com.byrios.balotaspa.core.normalizeTicketDrawEntries
 import com.byrios.balotaspa.print.PAPER_DOTS
+import com.byrios.balotaspa.ui.datedDrawName
 import com.byrios.balotaspa.ui.qrBitmap
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import java.text.Normalizer
@@ -133,7 +135,11 @@ private fun ticketLocalDate(timestamp: Long): String =
 private fun ticketLocalTime(timestamp: Long): String =
     ES_TIME.format(Instant.ofEpochMilli(timestamp).atZone(ZoneId.systemDefault()))
 
-private fun ticketDrawFor(draws: List<Draw>, id: String): Draw? = draws.firstOrNull { it.id == id }
+private fun Ticket.thermalDrawHeading(group: DrawEntryGroup, draws: List<Draw>): String {
+    val draw = draws.firstOrNull { it.id == group.drawId }
+    val name = group.drawName.ifEmpty { draw?.name?.ifEmpty { null } ?: "Sorteo" }
+    return datedDrawName(ticketDrawHeading(name, draw?.drawTime))
+}
 
 /** Port of formatThermalReceipt (text layout by paper columns). */
 internal fun formatTicketThermalReceipt(ticket: Ticket, draws: List<Draw>, paperWidth: Int = 58): String {
@@ -151,9 +157,7 @@ internal fun formatTicketThermalReceipt(ticket: Ticket, draws: List<Draw>, paper
     lines += "-".repeat(width)
 
     groups.forEach { group ->
-        val draw = ticketDrawFor(draws, group.drawId)
-        val label = ticketDrawHeading(group.drawName.ifEmpty { draw?.name?.ifEmpty { null } ?: "Sorteo" }, draw?.drawTime)
-        lines += ticketWrapText(label, width)
+        lines += ticketWrapText(ticket.thermalDrawHeading(group, draws), width)
 
         val items = group.entries.map { entry ->
             val number = ticketStrip(formatPlayNumberForDisplay(entry.number, entry.type))
@@ -189,8 +193,7 @@ private val BOLD_PREFIX = Regex("^(TX:|PREMIO|TOTAL)", RegexOption.IGNORE_CASE)
 private fun ticketThermalBoldLines(ticket: Ticket, draws: List<Draw>, paperWidth: Int, receipt: String): Set<String> {
     val width = ticketContentColumns(paperWidth)
     val headings = normalizeTicketDrawEntries(ticket).flatMap { group ->
-        val draw = ticketDrawFor(draws, group.drawId)
-        ticketWrapText(ticketDrawHeading(group.drawName.ifEmpty { draw?.name?.ifEmpty { null } ?: "Sorteo" }, draw?.drawTime), width)
+        ticketWrapText(ticket.thermalDrawHeading(group, draws), width)
             .map { it.trim() }
     }
     val header = listOf(

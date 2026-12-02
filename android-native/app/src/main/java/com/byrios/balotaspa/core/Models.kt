@@ -99,6 +99,9 @@ data class Draw(
     val updatedAt: Long = 0L,
     val createdBy: String = "",
     val updatedBy: String = "",
+    val scheduleDays: List<Long>? = null,
+    val scheduleStart: Long? = null,
+    val resultDay: Long? = null,
 ) {
     val isSpecial: Boolean get() = drawType == "special"
 }
@@ -146,6 +149,7 @@ data class Ticket(
     val sellerId: String? = null,
     val commission: Double = 0.0,
     val commissionRateApplied: Double? = null,
+    val drawDay: Long? = null,
 )
 
 data class ChancePayouts(val first: Double = 60.0, val second: Double = 8.0, val third: Double = 4.0)
@@ -214,6 +218,9 @@ data class AppUser(
     val saleLimits: UserSaleLimits? = null,
     /** Piezas por número a partir de las cuales las ventas de este usuario cuentan como excedente. Null: sin excedente propio. */
     val excessThreshold: Double? = null,
+    /** Backend-only fields; never include these in client writes. Epoch seconds, like Firebase auth_time. */
+    val passwordChangeRequired: Boolean = false,
+    val passwordValidAfter: Long = 0,
 )
 
 fun Draw.toPublicFirestore(): Map<String, Any?> =
@@ -324,6 +331,9 @@ fun specialPalePairFromMap(data: Map<String, Any?>): SpecialPalePairRule? {
 
 fun Draw.toFirestore(): Map<String, Any?> = buildMap<String, Any?> {
     put("id", id)
+    putIfNotNull("scheduleDays", scheduleDays)
+    putIfNotNull("scheduleStart", scheduleStart)
+    putIfNotNull("resultDay", resultDay)
     putIfNotNull("drawType", drawType)
     put("name", name)
     put("drawTime", drawTime)
@@ -357,6 +367,9 @@ fun Draw.toFirestore(): Map<String, Any?> = buildMap<String, Any?> {
 fun drawFromMap(id: String, data: Map<String, Any?>): Draw? = runCatching {
     Draw(
         id = id,
+        scheduleDays = asList(data["scheduleDays"])?.map { (it as Number).toLong() },
+        scheduleStart = millisOf(data["scheduleStart"]),
+        resultDay = (data["resultDay"] as? Number)?.toLong(),
         drawType = asString(data["drawType"]),
         name = asString(data["name"]) ?: "",
         drawTime = asString(data["drawTime"]) ?: "",
@@ -444,6 +457,7 @@ fun drawEntryGroupFromMap(data: Map<String, Any?>): DrawEntryGroup? = runCatchin
 
 fun Ticket.toFirestore(): Map<String, Any?> = buildMap<String, Any?> {
     put("id", id)
+    putIfNotNull("drawDay", drawDay)
     putIfNotNull("userId", userId)
     putIfNotNull("drawId", drawId)
     put("drawIds", drawIds)
@@ -470,6 +484,7 @@ fun ticketFromMap(id: String, data: Map<String, Any?>): Ticket? = runCatching<Ti
     val timestamp = millisOf(data["timestamp"]) ?: return@runCatching null
     Ticket(
         id = id,
+        drawDay = (data["drawDay"] as? Number)?.toLong(),
         userId = asString(data["userId"]),
         drawId = asString(data["drawId"]),
         drawIds = asList(data["drawIds"])?.map { it as? String ?: "" } ?: emptyList(),
@@ -679,6 +694,8 @@ fun appUserFromMap(id: String, data: Map<String, Any?>): AppUser? = runCatching<
         createdAt = millisOf(data["createdAt"]),
         saleLimits = userSaleLimitsFromMap(asMap(data["saleLimits"])),
         excessThreshold = asDouble(data["excessThreshold"])?.takeIf { it > 0 },
+        passwordChangeRequired = data["passwordChangeRequired"] == true,
+        passwordValidAfter = (data["passwordValidAfter"] as? Number)?.toLong() ?: 0L,
     )
 }.getOrNull()
 

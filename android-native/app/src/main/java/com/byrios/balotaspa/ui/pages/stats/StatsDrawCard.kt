@@ -36,6 +36,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -53,7 +54,6 @@ import androidx.compose.ui.unit.sp
 import com.byrios.balotaspa.core.Draw
 import com.byrios.balotaspa.core.DrawStatus
 import com.byrios.balotaspa.core.ExcessRow
-import com.byrios.balotaspa.core.GameType
 import com.byrios.balotaspa.core.PlayKind
 import com.byrios.balotaspa.core.Ticket
 import com.byrios.balotaspa.core.UserRole
@@ -61,7 +61,7 @@ import com.byrios.balotaspa.core.formatAMPM
 import com.byrios.balotaspa.core.formatCurrency
 import com.byrios.balotaspa.core.formatExcessText
 import com.byrios.balotaspa.core.formatPlayNumberForDisplay
-import com.byrios.balotaspa.core.getBusinessDate
+import com.byrios.balotaspa.core.reportingDate
 import com.byrios.balotaspa.core.getDrawStatus
 import com.byrios.balotaspa.core.getPlayTypeAbbreviation
 import com.byrios.balotaspa.core.getResultDigitsForPlay
@@ -96,8 +96,11 @@ private val statsReportFilterOptions = listOf(
     StatsFilterOption("global", "Global"),
     StatsFilterOption("chance", "Chances"),
     StatsFilterOption("excess", "Excedentes"),
-    StatsFilterOption("billete", "Billetes"),
-    StatsFilterOption("pale", "Palés"),
+)
+
+private val reportFilterSaver = Saver<String, String>(
+    save = { it },
+    restore = { saved -> statsReportFilterOptions.firstOrNull { it.id == saved }?.id ?: "global" },
 )
 
 private val StatsGreen100 = Color(0xFFDCFCE7)
@@ -121,7 +124,7 @@ internal fun StatsDrawCard(
     var isExpanded by rememberSaveable(draw.id) { mutableStateOf(false) }
     var selectedCombination by remember { mutableStateOf<StatsCombination?>(null) }
     var viewMode by rememberSaveable(draw.id) { mutableStateOf("grid") }
-    var reportFilter by rememberSaveable(draw.id) { mutableStateOf("global") }
+    var reportFilter by rememberSaveable(draw.id, stateSaver = reportFilterSaver) { mutableStateOf("global") }
     var selectedNumber by remember { mutableStateOf<String?>(null) }
     var isSharing by remember { mutableStateOf(false) }
     var isRegisteringExcess by remember { mutableStateOf(false) }
@@ -141,27 +144,17 @@ internal fun StatsDrawCard(
     }
 
     val isExcess = reportFilter == "excess"
-    val showsChances = reportFilter == "global" || reportFilter == "chance" || isExcess
     val visibleChanceGrid: Map<String, Double> = if (isExcess) {
         reportScope.excessByNumber(draw, grossStats.salesByNumber)
     } else stats.salesByNumber
-    val visibleChanceRows: List<ExcessRow> = when {
-        isExcess -> statsSortRows(visibleChanceGrid.map { (number, pieces) -> ExcessRow(number, pieces) })
-        showsChances -> stats.chanceRows
-        else -> emptyList()
-    }
-    val visibleCombinations = when (reportFilter) {
-        "global" -> stats.combinations
-        "pale" -> stats.combinations.filter { it.type == GameType.PALE }
-        "billete" -> stats.combinations.filter { it.type == GameType.BILLETE || it.type == GameType.BILLETE_ESPECIAL }
-        else -> emptyList()
-    }
+    val visibleChanceRows = if (isExcess) {
+        statsSortRows(visibleChanceGrid.map { (number, pieces) -> ExcessRow(number, pieces) })
+    } else stats.chanceRows
+    val visibleCombinations = if (reportFilter == "global") stats.combinations else emptyList()
     val filteredTotalSold = when {
         reportFilter == "global" -> stats.totalSoldMoney
-        reportFilter == "chance" -> stats.salesChance
         isExcess -> grossStats.salesChance
-        reportFilter == "billete" -> stats.salesBillete
-        else -> stats.salesPale
+        else -> stats.salesChance
     }
     val nothingToShare = visibleChanceRows.isEmpty() && visibleCombinations.isEmpty()
 
@@ -173,7 +166,7 @@ internal fun StatsDrawCard(
         isSharing = true
         scope.launch {
             try {
-                val date = getBusinessDate()
+                val date = draw.reportingDate()
                 val selectedFilterLabel = statsReportFilterOptions.firstOrNull { it.id == reportFilter }?.label ?: "Global"
                 val drawTimeLabel = formatAMPM(draw.drawTime)
                 val noExcessLabel = excessThreshold
@@ -189,7 +182,7 @@ internal fun StatsDrawCard(
                     chances = visibleChanceRows
                         .filter { isExcess || it.pieces >= 8 }
                         .map { ReportRow(it.number, "${reportPieces(it.pieces)} pz") },
-                    chancesGrid = if (showsChances) visibleChanceGrid else null,
+                    chancesGrid = visibleChanceGrid,
                     combinations = visibleCombinations.map { combo ->
                         ReportRow(
                             "${formatPlayNumberForDisplay(combo.number, combo.type)} ${getPlayTypeAbbreviation(combo.type)}",
@@ -609,33 +602,31 @@ internal fun StatsDrawCard(
                         StatsCombinationsSection(visibleCombinations) { selectedCombination = it }
                     }
                 } else {
-                    if (showsChances) {
-                        StatsNumberGrid(
-                            drawId = draw.id,
-                            salesByNumber = visibleChanceGrid,
-                            results = if (isExcess) null else draw.results?.mapIndexed { index, result ->
-                                getResultDigitsForPlay(draw, result, 2, PlayKind.CHANCE, index)
-                            },
-                            userId = reportScope.userId,
+                    StatsNumberGrid(
+                        drawId = draw.id,
+                        salesByNumber = visibleChanceGrid,
+                        results = if (isExcess) null else draw.results?.mapIndexed { index, result ->
+                            getResultDigitsForPlay(draw, result, 2, PlayKind.CHANCE, index)
+                        },
+                        userId = reportScope.userId,
+                    )
+                    FlowRow(
+                        Modifier.fillMaxWidth().padding(top = 16.dp).padding(horizontal = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterHorizontally),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        StatsLegendItem(
+                            if (isExcess) "Sin excedente" else "Sin ventas",
+                            Color.White.copy(alpha = 0.10f), Color.White.copy(alpha = 0.15f),
                         )
-                        FlowRow(
-                            Modifier.fillMaxWidth().padding(top = 16.dp).padding(horizontal = 4.dp),
-                            horizontalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterHorizontally),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            StatsLegendItem(
-                                if (isExcess) "Sin excedente" else "Sin ventas",
-                                Color.White.copy(alpha = 0.10f), Color.White.copy(alpha = 0.15f),
-                            )
-                            StatsLegendItem(
-                                if (isExcess) "Excedente bajo" else "Venta baja",
-                                Color(22, 163, 74).copy(alpha = 0.35f), Tw.emerald300.copy(alpha = 0.30f),
-                            )
-                            StatsLegendItem(
-                                if (isExcess) "Excedente alto" else "Venta alta",
-                                Color(22, 163, 74).copy(alpha = 0.90f), Color(0xFFA7F3D0).copy(alpha = 0.50f),
-                            )
-                        }
+                        StatsLegendItem(
+                            if (isExcess) "Excedente bajo" else "Venta baja",
+                            Color(22, 163, 74).copy(alpha = 0.35f), Tw.emerald300.copy(alpha = 0.30f),
+                        )
+                        StatsLegendItem(
+                            if (isExcess) "Excedente alto" else "Venta alta",
+                            Color(22, 163, 74).copy(alpha = 0.90f), Color(0xFFA7F3D0).copy(alpha = 0.50f),
+                        )
                     }
                     if (nothingToShare) StatsEmptyText("Sin ventas")
                     StatsCombinationsSection(visibleCombinations) { selectedCombination = it }

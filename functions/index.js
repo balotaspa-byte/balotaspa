@@ -291,6 +291,9 @@ exports.archiveDailySales = onSchedule({
   const today = getBusinessDate(now.getTime());
   const cutoff = startOfBusinessDate(today);
   const drawsSnapshot = await db.collection("draws").get();
+  // Calendar periods retain their original tickets. The legacy daily cleanup must not move or expire them.
+  if (drawsSnapshot.docs.some(d => Array.isArray(d.get("scheduleDays"))) ||
+      !(await db.collection("drawPeriods").limit(1).get()).empty) return;
   const drawsById = new Map(drawsSnapshot.docs.map((drawDoc) => [drawDoc.id, drawDoc.data()]));
   const ticketsSnapshot = await db.collection("tickets")
     .where("timestamp", "<", cutoff)
@@ -533,28 +536,17 @@ exports.createNewUser = functions.https.onCall(async (data, context) => {
   }
 });
 
-exports.resetUserPassword = functions.https.onCall(async (data, context) => {
-  if (!context.auth) {
-    throw new functions.https.HttpsError(
-      "unauthenticated",
-      "The function must be called while authenticated."
-    );
-  }
-
-  const { userId, newPassword } = data;
-
-  if (!userId || !newPassword) {
-      throw new functions.https.HttpsError(
-      "invalid-argument",
-      "Missing required data: userId and newPassword."
-    );
-  }
-
-  try {
-    await admin.auth().updateUser(userId, { password: newPassword });
-    return { result: `Successfully updated password for user ${userId}.` };
-  } catch (error) {
-    console.error("Error resetting password:", error);
-    throw new functions.https.HttpsError("internal", "Error resetting password.", error.message);
-  }
-});
+const { createPasswordRecovery, RecoveryError } = require("./passwordRecovery");
+const recovery = createPasswordRecovery({ auth: admin.auth(), db: admin.firestore() });
+function passwordCallable(change) {
+  return functions.runWith({ timeoutSeconds: 60 }).https.onCall(async (data, context) => {
+    try {
+      return await change(context.rawRequest.get("authorization"), data);
+    } catch (e) {
+      if (e instanceof RecoveryError) throw new functions.https.HttpsError(e.code, e.message);
+      throw new functions.https.HttpsError("internal", "El servicio de contraseñas no pudo confirmar la operación.");
+    }
+  });
+}
+exports.resetUserPassword = passwordCallable(recovery.resetUserPassword);
+exports.completeTemporaryPasswordChange = passwordCallable(recovery.completeTemporaryPasswordChange);

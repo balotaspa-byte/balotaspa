@@ -54,6 +54,7 @@ import com.byrios.balotaspa.ui.LIcon
 import com.byrios.balotaspa.ui.QrCodeImage
 import com.byrios.balotaspa.ui.Tracking
 import com.byrios.balotaspa.ui.Tw
+import com.byrios.balotaspa.ui.datedDrawName
 import com.byrios.balotaspa.ui.webText
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import java.time.Instant
@@ -128,11 +129,16 @@ internal fun TicketReceiptView(
         return calculateEntryPrize(entry, draw, settings)
     }
 
-    val sections = normalizeTicketDrawEntries(ticket).map { group ->
+    val groups = normalizeTicketDrawEntries(ticket)
+    val sections = groups.map { group ->
         val draw = draws.firstOrNull { it.id == group.drawId }
         val available = draw != null && hasCompleteDrawResults(draw)
         val stored = group.entries.sumOf { it.prize ?: 0.0 }
-        val drawPrize = if (useStoredPrizes || !available) stored else group.entries.sumOf { prizeFor(it, draw).prize }
+        val drawPrize = when {
+            useStoredPrizes && groups.size == 1 -> ticket.totalPrize ?: stored
+            useStoredPrizes || !available -> stored
+            else -> group.entries.sumOf { prizeFor(it, draw).prize }
+        }
         ReceiptSection(group.drawId, group.drawName, group.entries, group.subtotal, draw, available, drawPrize)
     }
     val sectionTotal = sections.sumOf { it.drawPrize }
@@ -315,7 +321,7 @@ private fun ReceiptDrawSection(ticket: Ticket, section: ReceiptSection, prizeFor
                 Text(formatAMPM(drawTime), style = webText(10.sp, FontWeight.Black, ReceiptColors.violet700))
             }
             Text(
-                drawName.uppercase(),
+                ticket.datedDrawName(drawName.uppercase()),
                 style = webText(12.sp, FontWeight.Black, ReceiptColors.violet700, Tracking.tight),
                 modifier = Modifier.weight(1f),
             )

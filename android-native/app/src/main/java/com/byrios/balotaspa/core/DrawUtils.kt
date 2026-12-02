@@ -38,13 +38,14 @@ fun hasCompleteDrawResults(draw: Draw): Boolean {
  * a las 02:00 (Panamá) con una función programada y aquí los oculta la app y el Admin los archiva.
  * Sin `resultsEnteredAt` no se pueden fechar, así que se conservan.
  */
-fun Draw.hasStaleResults(businessDate: String = getBusinessDate()): Boolean {
+fun Draw.hasStaleResults(businessDate: String = getBusinessDate(), today: Long = panamaDay()): Boolean {
+    if (scheduleDays != null) return !results.isNullOrEmpty() && (resultDay == null || resultDay != currentDrawDay(today))
     val enteredAt = resultsEnteredAt ?: return false
     return !results.isNullOrEmpty() && getBusinessDateForTimestamp(enteredAt) < businessDate
 }
 
 fun Draw.withoutStaleResults(businessDate: String = getBusinessDate()): Draw =
-    if (hasStaleResults(businessDate)) copy(results = null, resultsEnteredAt = null) else this
+    if (hasStaleResults(businessDate)) copy(results = null, resultsEnteredAt = null, resultDay = null) else this
 
 /** "1ro", "2do", "3ro"... (labels for result inputs). */
 fun getPrizePositionLabel(index: Int): String = PRIZE_POSITION_LABELS.getOrNull(index) ?: "${index + 1}mo"

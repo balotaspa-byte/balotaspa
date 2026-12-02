@@ -36,6 +36,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.byrios.balotaspa.core.UserRole
+import com.byrios.balotaspa.core.replacementPasswordError
 import com.byrios.balotaspa.ui.Brand
 import com.byrios.balotaspa.ui.LIcon
 import com.byrios.balotaspa.ui.LocalStore
@@ -145,12 +146,8 @@ internal fun SettingsProfileSection() {
     }
 
     fun handleUpdatePassword() {
-        if (newPassword.length < 6) {
-            securityFeedback = ProfileFeedback(false, "La contraseña debe tener al menos 6 caracteres.")
-            return
-        }
-        if (newPassword != confirmPassword) {
-            securityFeedback = ProfileFeedback(false, "Las contraseñas no coinciden.")
+        replacementPasswordError(newPassword, confirmPassword)?.let {
+            securityFeedback = ProfileFeedback(false, it)
             return
         }
         val authUser = FirebaseAuth.getInstance().currentUser

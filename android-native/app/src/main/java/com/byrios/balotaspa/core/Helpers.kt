@@ -227,8 +227,11 @@ fun hasDrawClosedByTime(closeTimeSort: Int?, nowMinutes: Int = getCurrentTimeMin
     return toBusinessMinutes(nowMinutes) >= toBusinessMinutes(closeTimeSort)
 }
 
-fun hasDrawClosedByTime(draw: Draw, nowMinutes: Int = getCurrentTimeMinutes()): Boolean =
-    hasDrawClosedByTime(draw.closeTimeSort, nowMinutes)
+fun hasDrawClosedByTime(draw: Draw, nowMinutes: Int = getCurrentTimeMinutes(), today: Long = panamaDay()): Boolean {
+    if (draw.scheduleDays == null) return hasDrawClosedByTime(draw.closeTimeSort, nowMinutes)
+    val day = draw.currentDrawDay(today) ?: return true
+    return day == today && nowMinutes >= (draw.closeTimeSort ?: 0)
+}
 
 private fun minutesUntilClose(draw: Draw, nowMinutes: Int): Double {
     val close = draw.closeTimeSort ?: return Double.POSITIVE_INFINITY

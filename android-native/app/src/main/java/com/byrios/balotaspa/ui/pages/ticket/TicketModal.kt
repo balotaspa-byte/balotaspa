@@ -77,6 +77,7 @@ import com.byrios.balotaspa.ui.Tracking
 import com.byrios.balotaspa.ui.Tw
 import com.byrios.balotaspa.ui.WebClickable
 import com.byrios.balotaspa.ui.capturable
+import com.byrios.balotaspa.ui.datedDrawName
 import com.byrios.balotaspa.ui.noRippleClick
 import com.byrios.balotaspa.ui.rememberCaptureController
 import com.byrios.balotaspa.ui.webText
@@ -140,7 +141,7 @@ fun TicketModal(
         ""
     }
     val digitalShareText = if (ticket.drawIds.size == 1) {
-        "Ticket para $singleDrawName\nTotal de venta: $${formatCurrency(ticket.total)}"
+        "Ticket para ${ticket.datedDrawName(singleDrawName)}\nTotal de venta: $${formatCurrency(ticket.total)}"
     } else {
         "Ticket ${shortId.uppercase(Locale.ROOT)}\nTotal de venta: $${formatCurrency(ticket.total)}"
     }
@@ -171,12 +172,18 @@ fun TicketModal(
         }
     }
 
-    fun handleShare() {
+    fun handleShare(asPdf: Boolean = false) {
+        if (isPrinting) return
         isPrinting = true
         scope.launch {
             try {
                 val bitmap = ticketCaptureBitmap(capture)
-                ticketShareImage(context, bitmap, fileName, digitalShareText, "Compartir Ticket")
+                if (asPdf) {
+                    val file = Share.writePdf(context, listOf(bitmap), "ticket-$shortId.pdf")
+                    Share.shareFile(context, file, "application/pdf", "Compartir ticket como PDF")
+                } else {
+                    ticketShareImage(context, bitmap, fileName, digitalShareText, "Compartir Ticket")
+                }
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
@@ -329,6 +336,7 @@ fun TicketModal(
                                 text = "Compartir Ticket",
                                 icon = LR.drawable.lucide_ic_share_2,
                                 onClick = { handleShare() },
+                                enabled = !isPrinting,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .shadow(10.dp, RoundedCornerShape(12.dp), spotColor = Brand.primary.copy(alpha = 0.2f)),
@@ -355,12 +363,21 @@ fun TicketModal(
                                     modifier = Modifier.weight(1f),
                                 )
                             }
-                            TicketActionButton(
-                                text = "Guardar Foto",
-                                icon = LR.drawable.lucide_ic_download,
-                                onClick = { handleSave() },
-                                modifier = Modifier.fillMaxWidth(),
-                            )
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                TicketActionButton(
+                                    text = "Guardar Foto",
+                                    icon = LR.drawable.lucide_ic_download,
+                                    onClick = { handleSave() },
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TicketActionButton(
+                                    text = "Compartir PDF",
+                                    icon = LR.drawable.lucide_ic_file_text,
+                                    onClick = { handleShare(asPdf = true) },
+                                    enabled = !isPrinting,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
                             Text(
                                 "CERRAR VENTANA",
                                 style = webText(10.sp, FontWeight.Bold, Tw.slate500, Tracking.widest),

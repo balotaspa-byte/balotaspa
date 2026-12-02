@@ -63,6 +63,7 @@ data class GlobalStats(
 class AppStore(context: Context) {
     private val appContext: Context = context.applicationContext
     private val auth: FirebaseAuth = FirebaseAuth.getInstance()
+    private val passwordRecovery = PasswordRecovery()
     private val db: FirebaseFirestore = FirebaseFirestore.getInstance()
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -80,6 +81,8 @@ class AppStore(context: Context) {
         private set
     /** Null means "show the login screen". */
     var currentUser by mutableStateOf<AppUser?>(null)
+        private set
+    var pendingPasswordEmail by mutableStateOf<String?>(null)
         private set
     /** Name shown in the daily welcome overlay (null when hidden). */
     var welcomeName by mutableStateOf<String?>(null)
@@ -171,11 +174,15 @@ class AppStore(context: Context) {
     private var refreshTick = 0
     private var subscriptionKey: String? = null
     private val dataListeners = mutableListOf<ListenerRegistration>()
+    private var ticketListener: ListenerRegistration? = null
+    private var ticketWindow by mutableStateOf<SalesWindow?>(null)
+    val activeDrawDay: Long? get() = ticketWindow?.day
+    private var ticketGeneration = 0L
     private var connectionCheck: Deferred<Boolean>? = null
     private var lastConnectionCheckAt = 0L
     private var offlineRetryJob: Job? = null
     private var closed = false
-    /** Día de negocio visto por última vez; al cambiar (02:00 Panamá) se recargan tickets y sorteos. */
+    /** Fallback for legacy draws whose day still starts at 02:00 in Panama. */
     private var lastBusinessDate = getBusinessDate()
     private var dayWatchJob: Job? = null
     /** Sorteos cuyos resultados son de un día anterior: ya no se muestran y el Admin los archiva. */
@@ -255,7 +262,13 @@ class AppStore(context: Context) {
             } catch (error: Exception) {
                 Log.w(TAG, "Login failed", error)
                 manualLogin = false
-                authError = signInErrorMessage(error)
+                if (password == TEMPORARY_PASSWORD && (error is FirebaseAuthInvalidCredentialsException ||
+                        (error is FirebaseAuthInvalidUserException && error.errorCode != "ERROR_USER_DISABLED"))) {
+                    pendingPasswordEmail = loginEmail
+                    authError = null
+                } else {
+                    authError = signInErrorMessage(error)
+                }
                 authLoading = false
             }
         }
@@ -303,10 +316,10 @@ class AppStore(context: Context) {
                     applyCurrentUser(null)
                 } else {
                     applyCurrentUser(userData)
-                    if (manualLogin) {
-                        manualLogin = false
+                    if (manualLogin && currentUser != null) {
                         showDailyWelcome(firebaseUser.uid, userData.name)
                     }
+                    manualLogin = false
                 }
             } catch (error: CancellationException) {
                 throw error
@@ -343,7 +356,16 @@ class AppStore(context: Context) {
             forcedLogoutMessage = "El rol de esta cuenta ya no está disponible. Contacta al administrador."
             throw IllegalStateException("Unsupported user role.")
         }
-        return appUserFromMap(snapshot.id, data) ?: throw IllegalStateException("Invalid user profile.")
+        val profile = appUserFromMap(snapshot.id, data) ?: throw IllegalStateException("Invalid user profile.")
+        if (!profile.passwordChangeRequired && profile.passwordValidAfter > 0) {
+            val claims = auth.currentUser?.takeIf { it.uid == uid }?.getIdToken(false)?.await()?.claims
+            val signedInAt = (claims?.get("auth_time") as? Number)?.toLong() ?: 0L
+            if (signedInAt < profile.passwordValidAfter) {
+                forcedLogoutMessage = "Tu contraseña cambió. Vuelve a iniciar sesión con la contraseña vigente."
+                throw IllegalStateException("Session predates password rotation.")
+            }
+        }
+        return profile
     }
 
     private fun showDailyWelcome(uid: String, name: String) {
@@ -360,7 +382,13 @@ class AppStore(context: Context) {
     }
 
     private fun applyCurrentUser(user: AppUser?) {
-        val accepted = user?.takeIf { it.status == "active" }
+        val active = user?.takeIf { it.status == "active" }
+        if (active?.passwordChangeRequired == true) {
+            forceLogout("El administrador restableció tu acceso. Usa la contraseña temporal y el código privado que te entregó.")
+            return
+        }
+        pendingPasswordEmail = null
+        val accepted = active
         if (currentUser?.id != accepted?.id || currentUser?.role != accepted?.role) {
             tickets = emptyList()
             ticketsLoadedFor = null
@@ -397,8 +425,48 @@ class AppStore(context: Context) {
         if (requireActiveUser().role != UserRole.CEO) throw StoreException("Solo el administrador puede realizar esta acción.")
     }
 
-    private fun withAdminDrawSettings(draw: Draw): Draw =
-        draw.copy(excessBaseline = adminDrawSettings[draw.id]?.let { drawFromMap(draw.id, it)?.excessBaseline })
+    internal suspend fun resetUserPassword(userId: String): RecoveryReceipt {
+        requireAdmin()
+        val actor = auth.currentUser ?: throw StoreException("Vuelve a iniciar sesión.")
+        if (userId == actor.uid || users.none { it.id == userId && it.role == UserRole.VENDEDOR && it.status == "active" }) {
+            throw StoreException("Selecciona la cuenta de otro vendedor activo.")
+        }
+        return passwordRecovery.reset(userId)
+    }
+
+    fun beginTemporaryPasswordChange(username: String, temporary: String) {
+        if (auth.currentUser != null) return
+        authError = null
+        if (username.isBlank() || temporary != TEMPORARY_PASSWORD) {
+            authError = "Escribe tu usuario y la contraseña temporal que te entregó el administrador."
+            return
+        }
+        pendingPasswordEmail = try {
+            loginEmailForUsername(username, adminEmail)
+        } catch (_: IllegalArgumentException) {
+            authError = "Comprueba el nombre de usuario."
+            null
+        }
+    }
+
+    suspend fun completeTemporaryPasswordChange(code: String, password: String, confirmation: String) {
+        val email = pendingPasswordEmail ?: throw StoreException("Escribe tu usuario y la contraseña temporal.")
+        if (!recoveryCodePattern.matches(code.trim())) {
+            throw StoreException("Escribe el código privado completo que te dio el administrador.")
+        }
+        replacementPasswordError(password, confirmation)?.let { throw StoreException(it) }
+        passwordRecovery.complete(email, code.trim(), password)
+        pendingPasswordEmail = null
+        authError = "Contraseña actualizada. Inicia sesión con tu nueva contraseña."
+    }
+
+    private fun withAdminDrawSettings(draw: Draw): Draw {
+        val privateData = adminDrawSettings[draw.id]
+        val currentCut = privateData?.takeIf {
+            draw.scheduleDays == null || (it["baselineDay"] as? Number)?.toLong() == draw.currentDrawDay()
+        }
+        return draw.copy(excessBaseline = currentCut?.let { drawFromMap(draw.id, it)?.excessBaseline })
+    }
 
     // ---------------------------------------------------------------------
     // Connectivity (App.tsx refreshConnectionState / checkConnectivity)
@@ -514,20 +582,20 @@ class AppStore(context: Context) {
     }
 
     private fun stopDataSubscriptions() {
+        ticketGeneration++
+        ticketListener?.remove()
+        ticketListener = null
         dataListeners.forEach { it.remove() }
         dataListeners.clear()
     }
 
-    /**
-     * Despierta justo después de las 02:00 de Panamá para que tickets y resultados del día anterior desaparezcan con la
-     * app abierta (la web lo hacía con una función programada que el plan Spark no permite).
-     */
+    /** Scheduled periods end at midnight in Panama; legacy draws still roll over at 02:00. */
     private fun startDayWatch() {
         if (dayWatchJob?.isActive == true) return
         dayWatchJob = scope.launch {
             while (isActive) {
                 val now = ServerTime.now()
-                val untilNextDay = getBusinessDayStart(now) + DAY_MS - now
+                val untilNextDay = minOf(panamaMidnight(panamaDay(now) + 1), getBusinessDayStart(now) + DAY_MS) - now
                 delay(untilNextDay.coerceAtLeast(0L) + DAY_CHANGE_MARGIN_MS)
                 checkBusinessDayChange()
             }
@@ -537,9 +605,15 @@ class AppStore(context: Context) {
     /** `delay` no avanza con el teléfono dormido: también se comprueba al volver a la app. */
     private fun checkBusinessDayChange() {
         val today = getBusinessDate()
-        if (today == lastBusinessDate) return
+        val next = salesWindow(draws)
+        if (ticketWindow == next && (draws.any { it.scheduleDays != null } || today == lastBusinessDate)) return
         lastBusinessDate = today
-        draws = draws.map { it.withoutStaleResults(today) }
+        draws = draws.map { withAdminDrawSettings(it.withoutStaleResults(today)) }
+        tickets = tickets.mapNotNull { next?.include(it) }
+        editingTicket = null
+        reusedTicket = null
+        sharedSaleCounters = emptyMap()
+        ticketWindow = next
         if (currentUser != null) softRefresh()
     }
 
@@ -576,7 +650,11 @@ class AppStore(context: Context) {
             val stale = transaction.get(drawRef).data?.let { drawFromMap(drawId, it) }?.takeIf { it.hasStaleResults() }
             val businessDate = stale?.let(::archivedResultsDate)
             val archive = stale?.let(::archivedResultsData)
-            if (businessDate == null || archive == null) {
+            if (stale?.scheduleDays != null) {
+                // Scheduled results were saved to the period atomically when they were entered.
+                transaction.update(drawRef, mapOf("results" to FieldValue.delete(), "resultsEnteredAt" to FieldValue.delete(), "resultDay" to FieldValue.delete()))
+                true
+            } else if (businessDate == null || archive == null) {
                 false
             } else {
                 val archiveRef = db.collection(RESULTS_ARCHIVE_COLLECTION).document(resultsArchiveId(businessDate, drawId))
@@ -591,8 +669,8 @@ class AppStore(context: Context) {
         startDayWatch()
         val today = getBusinessDate()
         lastBusinessDate = today
-        tickets = if (ticketsOwnerId == user.id) tickets.filter { getBusinessDateForTimestamp(it.timestamp) == today } else emptyList()
-        if (ticketsOwnerId != user.id) ticketsLoadedFor = null
+        if (ticketsOwnerId != user.id) tickets = emptyList()
+        ticketsLoadedFor = null
         ticketsOwnerId = user.id
         isTicketsRefreshing = true
         if (user.role != UserRole.CEO) users = emptyList()
@@ -620,35 +698,9 @@ class AppStore(context: Context) {
             val remoteIds = remoteDraws.map { it.id }.toSet()
             draws = remoteDraws + previousDraws.map { it.withoutStaleResults(businessDate) }
                 .filter { it.id !in remoteIds && it.results != null }
+            subscribeTickets(user, salesWindow(draws))
             if (shouldRecalculate) recalculatePrizes()
             if (user.role == UserRole.CEO && staleDrawIds.isNotEmpty()) archiveStaleResults(staleDrawIds)
-        }
-
-        val ticketsBase: Query = if (user.role == UserRole.CEO) {
-            db.collection("tickets")
-        } else {
-            db.collection("tickets").whereEqualTo("userId", user.id)
-        }
-        val ticketsQuery = ticketsBase
-            .whereGreaterThanOrEqualTo("timestamp", getBusinessDayStart())
-            .orderBy("timestamp", Query.Direction.DESCENDING)
-        dataListeners += ticketsQuery.addSnapshotListener { snapshot, error ->
-            if (currentUser?.id != user.id || currentUser?.role != user.role) return@addSnapshotListener
-            if (error != null || snapshot == null) {
-                isTicketsRefreshing = false
-                Log.e(TAG, "Tickets subscription error", error)
-                return@addSnapshotListener
-            }
-            val businessDate = getBusinessDate()
-            tickets = snapshot.documents
-                .mapNotNull { ticketFromMap(it.id, it.data ?: emptyMap()) }
-                .filter { getBusinessDateForTimestamp(it.timestamp) == businessDate }
-                .sortedByDescending { it.timestamp }
-            ticketsOwnerId = user.id
-            ticketsLoadedFor = user.id
-            lastTicketsSyncAt = System.currentTimeMillis()
-            isTicketsRefreshing = false
-            recalculatePrizes()
         }
 
         val settingsRef = db.collection("gameSettings")
@@ -747,6 +799,43 @@ class AppStore(context: Context) {
         }
     }
 
+    private fun subscribeTickets(user: AppUser, window: SalesWindow?) {
+        if (window == ticketWindow && ticketListener != null) return
+        val generation = ++ticketGeneration
+        ticketListener?.remove()
+        ticketListener = null
+        if (ticketWindow != window) {
+            editingTicket = null
+            reusedTicket = null
+            sharedSaleCounters = emptyMap()
+        }
+        ticketWindow = window
+        ticketsLoadedFor = null
+        tickets = tickets.mapNotNull { window?.include(it) }
+        isTicketsRefreshing = window != null
+        if (window == null) {
+            ticketsLoadedFor = user.id
+            return
+        }
+        val base = db.collection("tickets")
+        val query = if (user.role == UserRole.CEO) base else base.whereEqualTo("userId", user.id)
+        ticketListener = query.whereGreaterThanOrEqualTo("timestamp", window.start)
+            .whereLessThan("timestamp", window.end).orderBy("timestamp", Query.Direction.DESCENDING)
+            .addSnapshotListener { snapshot, error ->
+                if (ticketGeneration != generation || currentUser?.id != user.id || currentUser?.role != user.role) return@addSnapshotListener
+                isTicketsRefreshing = false
+                if (error != null || snapshot == null) {
+                    Log.e(TAG, "Tickets subscription error", error)
+                    ticketsLoadedFor = null
+                    return@addSnapshotListener
+                }
+                tickets = snapshot.documents.mapNotNull { doc -> doc.data?.let { ticketFromMap(doc.id, it) }?.let(window::include) }
+                ticketsLoadedFor = user.id
+                lastTicketsSyncAt = System.currentTimeMillis()
+                recalculatePrizes()
+            }
+    }
+
     /** Removes every listener and cancels pending work. The store cannot be used afterwards. */
     fun close() {
         closed = true
@@ -794,6 +883,10 @@ class AppStore(context: Context) {
     /** setDoc draws/{id} (local state is updated first, like the web). */
     suspend fun addDraw(draw: Draw) {
         requireAdmin()
+        draw.scheduleDays?.let {
+            saveSchedule(draw.id, it, draw.toPublicFirestore(), creating = true)
+            return
+        }
         guarded("No se pudo guardar el sorteo.") {
             db.collection("draws").document(draw.id).set(nonNullValues(draw.toPublicFirestore())).await()
         }
@@ -806,6 +899,12 @@ class AppStore(context: Context) {
      */
     suspend fun updateDraw(id: String, changes: Map<String, Any?>) {
         requireAdmin()
+        if ("scheduleDays" in changes) {
+            val days = (changes["scheduleDays"] as? List<*>)?.map { (it as Number).toLong() }
+                ?: throw StoreException("Selecciona las fechas del sorteo.")
+            saveSchedule(id, days, changes)
+            return
+        }
         if (changes.keys.any { it == "excessBaseline" || it == "excessThreshold" }) {
             throw StoreException("Los excedentes se guardan en la configuración privada del administrador.")
         }
@@ -824,6 +923,9 @@ class AppStore(context: Context) {
 
     suspend fun deleteDraw(id: String) {
         requireAdmin()
+        if (draws.firstOrNull { it.id == id }?.currentDrawDay() != null) {
+            throw StoreException("No se puede eliminar un sorteo con fechas pendientes.")
+        }
         guarded("No se pudo eliminar el sorteo.") {
             db.runBatch { batch ->
                 batch.delete(db.collection("draws").document(id))
@@ -831,6 +933,63 @@ class AppStore(context: Context) {
             }.await()
         }
         draws = draws.filterNot { it.id == id }
+    }
+
+    private suspend fun saveSchedule(id: String, days: List<Long>, changes: Map<String, Any?>, creating: Boolean = false) {
+        val drawRef = db.collection("draws").document(id)
+        val periods = db.collection("drawPeriods")
+        val observed = draws.firstOrNull { it.id == id }?.scheduleDays
+        guarded("No se pudo guardar el calendario.") {
+            db.runTransaction<Unit> { tx ->
+                val snapshot = tx.get(drawRef)
+                val previous = snapshot.data?.let { drawFromMap(id, it) }
+                if (creating == snapshot.exists() || previous?.scheduleDays != observed) {
+                    throw StoreException("El sorteo cambió. Vuelve a abrir sus ajustes.")
+                }
+                val now = ServerTime.now()
+                val today = panamaDay(now)
+                validateSchedule(days, previous, today)
+                val active = previous?.currentDrawDay(today)
+                if (active == today && previous != null && hasDrawClosedByTime(previous, getCurrentTimeMinutes(now), today)
+                    && changes["closeTimeSort"] is Number && (changes["closeTimeSort"] as Number).toInt() != previous.closeTimeSort) {
+                    throw StoreException("No se puede cambiar el cierre de un sorteo ya cerrado.")
+                }
+                val oldDays = previous?.scheduleDays.orEmpty()
+                val start = when {
+                    active != null -> previous.windowFor(active).start
+                    previous?.scheduleDays != null -> panamaMidnight(today)
+                    else -> getBusinessDayStart(now)
+                }
+                val legacyResults = previous?.takeIf { it.scheduleDays == null && !it.results.isNullOrEmpty() }
+                if (legacyResults != null && (legacyResults.hasStaleResults() || days.first() != today)) {
+                    throw StoreException("Archiva primero los resultados anteriores o conserva hoy como primera fecha.")
+                }
+                val businessDate = getBusinessDate(now)
+                val firstDate = java.time.LocalDate.ofEpochDay(days.first()).toString()
+                val counters = db.collection(SALE_COUNTERS_COLLECTION)
+                val legacyCounter = if (previous != null && previous.scheduleDays == null && businessDate != firstDate) {
+                    tx.get(counters.document(saleCounterId(id, businessDate))).data
+                } else null
+                val privateRef = db.collection("drawAdminSettings").document(id)
+                val adoptBaseline = previous != null && previous.scheduleDays == null && tx.get(privateRef).contains("excessBaseline")
+                val data = firestoreChanges(changes) + mapOf("scheduleDays" to days, "scheduleStart" to start) +
+                    (if (legacyResults != null) mapOf("resultDay" to days.first()) else emptyMap())
+                tx.set(drawRef, data, SetOptions.merge())
+                if (adoptBaseline) tx.update(privateRef, "baselineDay", days.first())
+                if (legacyCounter != null) tx.set(counters.document(saleCounterId(id, firstDate)), legacyCounter + ("businessDate" to firstDate))
+                (oldDays - days.toSet()).filter { it >= today }.forEach { tx.delete(periods.document(it.toString())) }
+                days.forEachIndexed { index, day ->
+                    val periodData = mapOf(
+                        "drawId" to id, "drawDay" to day, "drawName" to (data["name"] ?: previous?.name.orEmpty()),
+                        "drawTime" to (data["drawTime"] ?: previous?.drawTime.orEmpty()),
+                        "startAt" to if (index == 0) start else panamaMidnight(days[index - 1] + 1),
+                        "endAt" to panamaMidnight(day + 1),
+                    )
+                    val savedResults = if (index == 0 && legacyResults != null) mapOf("results" to legacyResults.results) else emptyMap()
+                    tx.set(periods.document(day.toString()), periodData + savedResults, SetOptions.merge())
+                }
+            }.await()
+        }
     }
 
     // Older releases stored the default beside the private cuts. Move only the default once.
@@ -868,7 +1027,10 @@ class AppStore(context: Context) {
         val baseline = (draw.excessBaseline ?: emptyMap()) + (reportScope to counts)
         val value: Any = baseline.mapValues { (_, scopeCounts) -> scopeCounts.mapValues { (_, pieces) -> firestoreNumber(pieces) } }
         guarded("No se pudo registrar el corte.") {
-            db.collection("drawAdminSettings").document(drawId).set(mapOf("excessBaseline" to value), SetOptions.merge()).await()
+            db.collection("drawAdminSettings").document(drawId).set(
+                mapOf("excessBaseline" to value, "baselineDay" to draw.currentDrawDay()),
+                SetOptions.mergeFields("excessBaseline", "baselineDay"),
+            ).await()
         }
     }
 
@@ -881,9 +1043,18 @@ class AppStore(context: Context) {
         val user = requireActiveUser()
         validateSaleGroups(ticket.drawIds, normalizeTicketDrawEntries(ticket))
         requireOpenSaleDraws(ticket.drawIds, draws)
-        val finalTicket = prepareNewTicket(ticket.copy(commissionRateApplied = user.commission), user, user.id, ServerTime.now())
+        val now = ServerTime.now()
+        val draw = draws.first { it.id == ticket.drawIds.single() }
+        val day = draw.currentDrawDay(panamaDay(now))
+        if (draw.scheduleDays != null && (day == null || activeDrawDay != day)) {
+            checkBusinessDayChange()
+            throw StoreException("Cambió la fecha del sorteo. Revisa la jugada antes de confirmar.")
+        }
+        val finalTicket = prepareNewTicket(ticket.copy(commissionRateApplied = user.commission, drawDay = day), user, user.id, now)
         commitTicketWithSaleLimits(user.id, previous = null, next = finalTicket, ticketId = finalTicket.id, failedMessage = SALE_FAILED_MESSAGE)
-        tickets = (listOf(finalTicket) + tickets.filterNot { it.id == finalTicket.id }).sortedByDescending { it.timestamp }
+        if (currentUser?.id == user.id && ticketWindow?.include(finalTicket) != null) {
+            tickets = (listOf(finalTicket) + tickets.filterNot { it.id == finalTicket.id }).sortedByDescending { it.timestamp }
+        }
         return finalTicket
     }
 
@@ -896,7 +1067,7 @@ class AppStore(context: Context) {
         val user = requireActiveUser()
         val existing = tickets.firstOrNull { it.id == id } ?: throw StoreException("Ticket no encontrado: $id")
         if (user.role != UserRole.CEO && existing.userId != user.id) throw StoreException("No puedes modificar tickets de otro vendedor.")
-        val merged = ticket.copy(id = id)
+        val merged = ticket.copy(id = id, drawDay = existing.drawDay, timestamp = existing.timestamp)
         val requested = editingDrawIds ?: merged.drawIds
         validateSaleGroups(requested, normalizeTicketDrawEntries(merged))
         requireOpenSaleDraws((existing.drawIds + requested).distinct(), draws)
@@ -976,7 +1147,7 @@ class AppStore(context: Context) {
         val sellerLimits = saleLimitsOf(ownerId)
         val sharedLimits = settings.saleLimits.shared
         if (!sellerLimits.isActive && !sharedLimits.isActive) return null
-        val businessDate = stored?.let { getBusinessDateForTimestamp(it.timestamp) } ?: getBusinessDate()
+        val businessDate = stored?.reportingDate() ?: draws.firstOrNull { it.id == drawId }?.reportingDate() ?: getBusinessDate()
         return DraftSaleContext(
             proposed = saleUsageOf(entries),
             previous = stored?.let { ticketSaleUsage(it, drawId) } ?: SaleUsage(),
@@ -1022,7 +1193,7 @@ class AppStore(context: Context) {
     suspend fun refreshSharedSaleCounter(drawId: String) {
         val user = currentUser ?: return
         if (user.role == UserRole.CEO || !settings.saleLimits.shared.isActive) return
-        val counterId = saleCounterId(drawId, getBusinessDate())
+        val counterId = saleCounterId(drawId, draws.firstOrNull { it.id == drawId }?.reportingDate() ?: getBusinessDate())
         try {
             val snapshot = db.collection(SALE_COUNTERS_COLLECTION).document(counterId).get().await()
             if (currentUser?.id == user.id) sharedSaleCounters = sharedSaleCounters + (counterId to saleUsageFromCounter(snapshot.data))
@@ -1036,14 +1207,12 @@ class AppStore(context: Context) {
     /** Guarda gameSettings/general.saleLimits; con límite general activo reconstruye los contadores del día. */
     suspend fun updateSaleLimits(limits: SaleLimitSettings) {
         requireAdmin()
-        val businessDate = getBusinessDate()
         val counters = if (limits.shared.isActive) {
             if (!ticketsLoaded) throw StoreException(SALES_LOADING_MESSAGE)
-            val todayTickets = tickets.filter { getBusinessDateForTimestamp(it.timestamp) == businessDate }
-            (todayTickets.flatMap { ticket -> normalizeTicketDrawEntries(ticket).map { it.drawId } } + draws.map { it.id })
-                .distinct()
-                .take(BATCH_SIZE - 1)
-                .associateWith { drawId -> saleUsageFromTickets(todayTickets, drawId, businessDate) }
+            draws.associate { draw ->
+                val date = draw.reportingDate()
+                (draw.id to date) to saleUsageFromTickets(tickets, draw.id, date)
+            }
         } else {
             emptyMap()
         }
@@ -1054,7 +1223,8 @@ class AppStore(context: Context) {
                 mapOf("saleLimits" to limits.toFirestore()),
                 SetOptions.merge(),
             )
-            counters.forEach { (drawId, usage) ->
+            counters.forEach { (key, usage) ->
+                val (drawId, businessDate) = key
                 batch.set(
                     db.collection(SALE_COUNTERS_COLLECTION).document(saleCounterId(drawId, businessDate)),
                     mapOf(
@@ -1088,8 +1258,8 @@ class AppStore(context: Context) {
         val sellerLimits = saleLimitsOf(ownerId)
         val sharedLimits = settings.saleLimits.shared
         val checks = next?.let { ticket ->
-            val businessDate = getBusinessDateForTimestamp(ticket.timestamp)
-            val sameDayPrevious = previous?.takeIf { getBusinessDateForTimestamp(it.timestamp) == businessDate }
+            val businessDate = ticket.reportingDate()
+            val sameDayPrevious = previous?.takeIf { it.reportingDate() == businessDate }
             normalizeTicketDrawEntries(ticket).map { it.drawId }.distinct().map { drawId ->
                 TicketLimitCheck(
                     drawId,
@@ -1108,8 +1278,7 @@ class AppStore(context: Context) {
                 if (!validation.success) throw StoreException(validation.message ?: SALE_LIMIT_MESSAGE)
             }
         }
-        if (auth.currentUser == null) return
-
+        if (auth.currentUser == null) throw StoreException("Inicia sesión antes de guardar la venta.")
         val ticketRef = db.collection("tickets").document(ticketId)
         val ticketData = next?.let { nonNullValues(it.toFirestore()) }
         val deltas = if (sharedLimits.isActive) saleCounterDeltas(previous, next) else emptyList()
@@ -1286,7 +1455,31 @@ class AppStore(context: Context) {
         if (live != null && user.role != UserRole.CEO && live.data["userId"] != user.id) {
             throw StoreException("No tienes permiso para consultar este ticket.")
         }
-        return resolveScannedTicket(ticketId, live, archives, getBusinessDate())
+        val now = ServerTime.now()
+        val today = panamaDay(now)
+        val scanned = resolveScannedTicket(ticketId, live, archives, getBusinessDate(now), today)
+        if (live == null) return scanned
+        val ticket = scanned.ticket
+        val active = salesWindow(draws, now)?.include(ticket)
+        if (active?.drawDay != null) return scanned.copy(ticket = active, useStoredPrizes = false)
+        val period = guarded("No se pudo consultar la fecha archivada del ticket.") {
+            val periods = db.collection("drawPeriods")
+            if (ticket.drawDay != null) periods.document(ticket.drawDay.toString()).get(Source.SERVER).await().data
+            else periods.whereLessThanOrEqualTo("startAt", ticket.timestamp).orderBy("startAt", Query.Direction.DESCENDING)
+                .limit(1).get(Source.SERVER).await().documents.firstOrNull()?.data
+        } ?: return scanned
+        val day = asLong(period["drawDay"]) ?: return scanned
+        val id = period["drawId"] as? String ?: return scanned
+        if (id !in ticket.drawIds || ticket.timestamp !in (asLong(period["startAt"]) ?: return scanned) until (asLong(period["endAt"]) ?: return scanned)) return scanned
+        val snapshot = asMap(period["drawSnapshot"])?.let { drawFromMap(id, it) } ?: Draw(
+            id = id, name = asString(period["drawName"]).orEmpty(), drawTime = asString(period["drawTime"]).orEmpty(),
+            results = asList(period["results"])?.filterIsInstance<String>(),
+        )
+        val dated = ticket.copy(drawDay = day)
+        val historical = asMap(period["prizeSettings"])?.let {
+            recalculateTicketPrizes(dated, mapOf(id to snapshot), AppSettings().mergeGeneral(it))
+        } ?: dated
+        return scanned.copy(ticket = historical, drawSnapshots = listOf(snapshot), useStoredPrizes = day < today)
     }
 
     // ---------------------------------------------------------------------
@@ -1320,6 +1513,7 @@ class AppStore(context: Context) {
         if (!DIGITS.matches(commissionPercent) || BigInteger(commissionPercent) > BigInteger.valueOf(100)) {
             throw StoreException("La comisión debe ser un número entero entre 0 y 100.")
         }
+        if (password == TEMPORARY_PASSWORD) throw StoreException("La contraseña temporal está reservada para recuperaciones con código. Elige otra.")
         if (password.length < 6) throw StoreException("La contraseña debe tener al menos 6 caracteres.")
 
         try {
@@ -1575,12 +1769,16 @@ class AppStore(context: Context) {
     suspend fun setResults(drawId: String, results: List<String>) {
         requireAdmin()
         val draw = draws.firstOrNull { it.id == drawId } ?: throw StoreException("Sorteo no encontrado: $drawId")
+        if (draw.scheduleDays != null) {
+            saveScheduledResults(draw, results)
+            return
+        }
         // Los resultados de un día anterior se guardan en el archivo antes de que los de hoy ocupen su lugar.
         if (drawId in staleResultDrawIds) tryArchiveResultsOf(drawId)
 
         val updated = draw.copy(results = results, resultsEnteredAt = ServerTime.now())
         guarded("No se pudieron guardar los resultados.") {
-            db.collection("draws").document(drawId).set(nonNullValues(updated.toPublicFirestore()), SetOptions.merge()).await()
+            db.collection("draws").document(drawId).update(mapOf("results" to results, "resultsEnteredAt" to updated.resultsEnteredAt)).await()
         }
         draws = draws.map { if (it.id == drawId) updated else it }
         recalculatePrizes()
@@ -1591,10 +1789,13 @@ class AppStore(context: Context) {
     suspend fun removeResults(drawId: String) {
         requireAdmin()
         val draw = draws.firstOrNull { it.id == drawId } ?: throw StoreException("Sorteo no encontrado: $drawId")
+        if (draw.scheduleDays != null) {
+            saveScheduledResults(draw, null)
+            return
+        }
 
         val cleared = draw.copy(results = null, resultsEnteredAt = null)
-        val payload = nonNullValues(cleared.toPublicFirestore()) +
-            mapOf("results" to FieldValue.delete(), "resultsEnteredAt" to FieldValue.delete())
+        val payload = mapOf("results" to FieldValue.delete(), "resultsEnteredAt" to FieldValue.delete())
         guarded("No se pudieron eliminar los resultados.") {
             db.collection("draws").document(drawId).set(payload, SetOptions.merge()).await()
         }
@@ -1606,6 +1807,46 @@ class AppStore(context: Context) {
     private suspend fun writeAffectedTickets(drawId: String) {
         val affected = tickets.filter { drawId in it.drawIds }
         commitUpdates(affected.map { db.collection("tickets").document(it.id) to nonNullValues(it.toFirestore()) })
+    }
+
+    private suspend fun saveScheduledResults(draw: Draw, results: List<String>?) {
+        val day = panamaDay()
+        if (!draw.canRecordResults()) {
+            throw StoreException("Los resultados se registran el día del sorteo, después del cierre.")
+        }
+        val ref = db.collection("draws").document(draw.id)
+        val (updated, prizeSettings) = guarded("No se pudieron guardar los resultados del sorteo.") {
+            db.runTransaction { tx ->
+                val latest = tx.get(ref).data?.let { drawFromMap(draw.id, it) }
+                    ?: throw StoreException("Sorteo no encontrado.")
+                val time = ServerTime.now()
+                if (panamaDay(time) != day || latest.scheduleDays == null || !latest.canRecordResults(time)) {
+                    throw StoreException("Cambió el sorteo seleccionado.")
+                }
+                val next = latest.copy(results = results, resultsEnteredAt = time.takeIf { results != null }, resultDay = day.takeIf { results != null })
+                val config = AppSettings().mergeGeneral(tx.get(db.collection("gameSettings").document("general")).data.orEmpty())
+                val prices = mapOf("pricePerTime" to config.pricePerTime, "commissionRate" to config.commissionRate,
+                    "chancePrices" to config.chancePrices.map { it.toFirestore() })
+                val value = results ?: FieldValue.delete()
+                tx.update(ref, mapOf("results" to value, "resultDay" to (next.resultDay ?: FieldValue.delete()),
+                    "resultsEnteredAt" to (next.resultsEnteredAt ?: FieldValue.delete())))
+                tx.update(db.collection("drawPeriods").document(day.toString()), mapOf(
+                    "results" to value, "drawSnapshot" to next.toPublicFirestore(), "prizeSettings" to prices,
+                ))
+                next to config
+            }.await()
+        }
+        guarded("Los resultados se guardaron, pero no se pudieron actualizar los premios.") {
+            val window = updated.windowFor(day)
+            val stored = db.collection("tickets").whereGreaterThanOrEqualTo("timestamp", window.start)
+                .whereLessThan("timestamp", window.end).get(Source.SERVER).await()
+            val affected = stored.documents.mapNotNull { doc ->
+                val ticket = doc.data?.let { ticketFromMap(doc.id, it) }?.let(window::include) ?: return@mapNotNull null
+                val settled = recalculateTicketPrizes(ticket, mapOf(draw.id to updated), prizeSettings)
+                doc.reference to nonNullValues(settled.toFirestore()).filterKeys { it in setOf("entries", "drawEntries", "hasResults", "totalPrize", "isWinner") }
+            }
+            commitUpdates(affected)
+        }
     }
 
     /**

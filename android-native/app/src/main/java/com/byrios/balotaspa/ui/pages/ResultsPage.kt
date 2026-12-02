@@ -31,6 +31,7 @@ import com.byrios.balotaspa.core.GameType
 import com.byrios.balotaspa.core.UserRole
 import com.byrios.balotaspa.core.calculateTicketPayoutForDraw
 import com.byrios.balotaspa.core.calculateTicketSalesForDraw
+import com.byrios.balotaspa.core.canRecordResults
 import com.byrios.balotaspa.core.getDrawPrizeCount
 import com.byrios.balotaspa.core.getDrawPrizeDigits
 import com.byrios.balotaspa.core.getEntriesForDraw
@@ -106,10 +107,10 @@ fun ResultsPage() {
         }
     }
 
-    val drawsPendingResults = remember(draws, tickets) {
+    val drawsPendingResults = remember(draws, tickets, clockTick) {
         sortDrawsChronologically(
             draws.filter { draw ->
-                draw.isActive && !hasCompleteDrawResults(draw) &&
+                draw.isActive && draw.canRecordResults() && !hasCompleteDrawResults(draw) &&
                     (draw.drawType != "special" || tickets.any { it.drawIds.contains(draw.id) || it.drawId == draw.id })
             },
         )
@@ -226,7 +227,7 @@ fun ResultsPage() {
                     }
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
-                            "SORTEOS DE HOY",
+                            "SORTEO EN CURSO",
                             style = webText(9.sp, FontWeight.Black, Tw.slate500, 0.2.em),
                             modifier = Modifier.padding(horizontal = 8.dp),
                         )
@@ -239,7 +240,7 @@ fun ResultsPage() {
                                     hasResults = hasCompleteDrawResults(draw),
                                     prizesExceedSales = prizesExceedSales,
                                     selected = selectedDrawId == draw.id,
-                                    isCEO = isCEO,
+                                    isCEO = isCEO && draw.canRecordResults(),
                                     onOpenEditor = {
                                         selectedDrawId = draw.id
                                         isResultEditorOpen = true

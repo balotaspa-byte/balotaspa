@@ -1,5 +1,6 @@
 package com.byrios.balotaspa.ui.pages.settings
 
+import android.app.DatePickerDialog
 import android.app.TimePickerDialog
 import android.content.Context
 import androidx.compose.foundation.background
@@ -30,12 +31,16 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.byrios.balotaspa.core.AllowedSpecialBets
 import com.byrios.balotaspa.core.Draw
+import com.byrios.balotaspa.core.ServerTime
 import com.byrios.balotaspa.core.StoreException
 import com.byrios.balotaspa.core.UserRole
+import com.byrios.balotaspa.core.currentDrawDay
 import com.byrios.balotaspa.core.formatAMPM
 import com.byrios.balotaspa.core.generateId
 import com.byrios.balotaspa.core.isRegularDraw
 import com.byrios.balotaspa.core.minutesToTime
+import com.byrios.balotaspa.core.panamaDay
+import com.byrios.balotaspa.core.rememberMinuteTick
 import com.byrios.balotaspa.core.sortDrawsChronologically
 import com.byrios.balotaspa.core.timeToMinutes
 import com.byrios.balotaspa.ui.Brand
@@ -47,7 +52,10 @@ import com.byrios.balotaspa.ui.Tw
 import com.byrios.balotaspa.ui.TwSize
 import com.byrios.balotaspa.ui.WebButton
 import com.byrios.balotaspa.ui.WebClickable
+import com.byrios.balotaspa.ui.formatDrawDay
 import com.byrios.balotaspa.ui.webText
+import java.time.LocalDate
+import java.time.ZoneId
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import com.composables.icons.lucide.R as LR
@@ -59,6 +67,7 @@ internal fun SettingsDrawsSection() {
     var isModalOpen by remember { mutableStateOf(false) }
     var editingDraw by remember { mutableStateOf<Draw?>(null) }
     val normalDraws = sortDrawsChronologically(store.draws).filter { isRegularDraw(it) }
+    val today = remember(rememberMinuteTick(store.resumeTick)) { panamaDay() }
 
     fun openModal(draw: Draw?) {
         editingDraw = draw
@@ -94,6 +103,7 @@ internal fun SettingsDrawsSection() {
                 normalDraws.forEach { draw ->
                     DrawsSettingsRow(
                         draw = draw,
+                        today = today,
                         onToggle = { runAction { store.updateDraw(draw.id, mapOf("isActive" to !draw.isActive)) } },
                         onEdit = { openModal(draw) },
                         onDelete = {
@@ -121,6 +131,7 @@ internal fun SettingsDrawsSection() {
     if (isModalOpen) {
         DrawsFormModal(
             draw = editingDraw,
+            today = today,
             scope = scope,
             onClose = {
                 editingDraw = null
@@ -131,7 +142,7 @@ internal fun SettingsDrawsSection() {
 }
 
 @Composable
-private fun DrawsSettingsRow(draw: Draw, onToggle: () -> Unit, onEdit: () -> Unit, onDelete: () -> Unit) {
+private fun DrawsSettingsRow(draw: Draw, today: Long, onToggle: () -> Unit, onEdit: () -> Unit, onDelete: () -> Unit) {
     val shape = RoundedCornerShape(16.dp)
     Row(
         Modifier
@@ -179,6 +190,15 @@ private fun DrawsSettingsRow(draw: Draw, onToggle: () -> Unit, onEdit: () -> Uni
                     softWrap = false,
                 )
             }
+            val pending = draw.scheduleDays?.filter { it >= today }
+            Text(
+                when {
+                    pending == null -> "Sin calendario programado"
+                    pending.isEmpty() -> "Sin fechas pendientes"
+                    else -> "Fechas: ${pending.joinToString(", ", transform = ::formatDrawDay)}"
+                },
+                style = webText(TwSize.xs, FontWeight.Bold, Tw.slate300),
+            )
         }
 
         SettingsPermissionGuard(
@@ -251,9 +271,80 @@ private fun DrawsTimeInput(value: String, onChange: (String) -> Unit) {
 }
 
 @Composable
-private fun DrawsFormModal(draw: Draw?, scope: CoroutineScope, onClose: () -> Unit) {
+private fun DrawScheduleField(days: List<Long>, lockedDay: Long?, onChange: (List<Long>) -> Unit) {
+    val context = LocalContext.current
+    var error by remember(days) { mutableStateOf("") }
+
+    fun pickDate(replacing: Long?) {
+        val minimum = maxOf(panamaDay(), lockedDay?.plus(1) ?: Long.MIN_VALUE)
+        val remaining = days.filterNot { it == replacing }
+        val initial = replacing?.takeIf { it >= minimum }
+            ?: generateSequence(minimum) { it + 1 }.first { it !in remaining }
+        val date = LocalDate.ofEpochDay(initial)
+        DatePickerDialog(
+            context,
+            { _, year, month, dayOfMonth ->
+                val picked = LocalDate.of(year, month + 1, dayOfMonth).toEpochDay()
+                when {
+                    picked < panamaDay() -> error = "La fecha no puede ser anterior a hoy en Panamá."
+                    picked in remaining -> error = "El ${formatDrawDay(picked)} ya está en el calendario."
+                    lockedDay != null && picked <= lockedDay -> error = "Elige una fecha posterior a la del sorteo en curso."
+                    else -> {
+                        error = ""
+                        onChange((remaining + picked).sorted())
+                    }
+                }
+            },
+            date.year, date.monthValue - 1, date.dayOfMonth,
+        ).apply {
+            // The native picker interprets minDate in the device zone; its calendar fields represent Panama dates.
+            datePicker.minDate = LocalDate.ofEpochDay(minimum).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
+        }.show()
+    }
+
+    SettingsField("Fechas del sorteo (${days.size}/5)") {
+        Text(
+            "Elige de una a cinco fechas de hoy en adelante (Panamá).",
+            style = webText(TwSize.xs, FontWeight.Normal, Tw.slate400),
+        )
+        days.forEach { day ->
+            Row(
+                Modifier.fillMaxWidth().padding(vertical = 3.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (day == lockedDay) {
+                    LIcon(LR.drawable.lucide_ic_lock, size = 14.dp, tint = Tw.slate400)
+                    Text(
+                        "${formatDrawDay(day)} · En curso (no se puede cambiar)",
+                        style = webText(TwSize.xs, FontWeight.Bold, Color.White),
+                    )
+                } else {
+                    SettingsModalButton(
+                        formatDrawDay(day), { pickDate(day) }, Modifier.weight(1f), primary = false,
+                        icon = LR.drawable.lucide_ic_pen, height = 34.dp, textSize = TwSize.xs,
+                    )
+                    SettingsModalButton(
+                        "Quitar", { onChange(days - day) }, primary = false,
+                        height = 34.dp, textSize = TwSize.xs,
+                    )
+                }
+            }
+        }
+        if (days.size < 5) {
+            SettingsModalButton(
+                "Añadir fecha", { pickDate(null) }, Modifier.fillMaxWidth(), primary = false,
+                icon = LR.drawable.lucide_ic_plus, height = 34.dp, textSize = TwSize.xs,
+            )
+        }
+        if (error.isNotEmpty()) SettingsErrorBox(error)
+    }
+}
+
+@Composable
+private fun DrawsFormModal(draw: Draw?, today: Long, scope: CoroutineScope, onClose: () -> Unit) {
     val store = LocalStore.current
-    val initialDrawTime = draw?.drawTimeSort?.takeIf { it != 0 }?.let { minutesToTime(it) } ?: "12:00"
+    val initialDrawTime = draw?.drawTimeSort?.let(::minutesToTime) ?: draw?.drawTime?.ifEmpty { null } ?: "12:00"
     var name by remember { mutableStateOf(draw?.name.orEmpty()) }
     var drawTime by remember { mutableStateOf(initialDrawTime) }
     var digitsMode by remember { mutableStateOf(draw?.digitsMode?.takeIf { it != 0 } ?: 2) }
@@ -265,8 +356,13 @@ private fun DrawsFormModal(draw: Draw?, scope: CoroutineScope, onClose: () -> Un
     }
     var isActive by remember { mutableStateOf(draw?.isActive ?: true) }
     var error by remember { mutableStateOf("") }
+    var saving by remember { mutableStateOf(false) }
+    var editedDays by remember { mutableStateOf(draw?.scheduleDays.orEmpty()) }
+    val lockedDay = draw?.currentDrawDay(today)
+    val days = (editedDays.filter { it >= today } + listOfNotNull(lockedDay)).distinct().sorted()
 
     fun submit() {
+        if (saving) return
         if (name.trim().isEmpty()) {
             error = "El nombre es obligatorio"
             return
@@ -276,10 +372,23 @@ private fun DrawsFormModal(draw: Draw?, scope: CoroutineScope, onClose: () -> Un
             error = "La hora de cierre es obligatoria"
             return
         }
+        if (days.isEmpty()) {
+            error = "Añade al menos una fecha para este sorteo."
+            return
+        }
+        if (draw != null) {
+            val latest = store.draws.firstOrNull { it.id == draw.id }
+            if (latest == null || latest.scheduleDays != draw.scheduleDays) {
+                error = "El calendario cambió. Vuelve a abrir el sorteo para editar sus fechas."
+                return
+            }
+        }
         val closeTimeSort = timeToMinutes(closeTime)
-        val now = System.currentTimeMillis()
+        val now = ServerTime.now()
         val by = store.currentUser?.username?.takeIf { it.isNotEmpty() } ?: "admin"
         val editing = draw
+        error = ""
+        saving = true
         scope.launch {
             try {
                 if (editing != null) {
@@ -294,6 +403,7 @@ private fun DrawsFormModal(draw: Draw?, scope: CoroutineScope, onClose: () -> Un
                             "closeTimeSort" to closeTimeSort,
                             "digitsMode" to digitsMode,
                             "isActive" to isActive,
+                            "scheduleDays" to days,
                             "updatedAt" to now,
                             "updatedBy" to by,
                         ),
@@ -311,6 +421,7 @@ private fun DrawsFormModal(draw: Draw?, scope: CoroutineScope, onClose: () -> Un
                             digitsMode = digitsMode,
                             allowedSpecialBets = AllowedSpecialBets(pale = false, billete = false),
                             isActive = isActive,
+                            scheduleDays = days,
                             createdAt = now,
                             updatedAt = now,
                             createdBy = by,
@@ -318,21 +429,31 @@ private fun DrawsFormModal(draw: Draw?, scope: CoroutineScope, onClose: () -> Un
                         ),
                     )
                 }
+                onClose()
             } catch (e: StoreException) {
-                Dialogs.alert(e.message ?: "No se pudo guardar el sorteo.")
+                error = e.message ?: "No se pudo guardar el sorteo."
+            } finally {
+                saving = false
             }
         }
-        onClose()
     }
 
     SettingsFormModal(
         title = if (draw != null) "Editar Sorteo" else "Nuevo Sorteo",
         icon = LR.drawable.lucide_ic_tag,
-        onClose = onClose,
+        onClose = { if (!saving) onClose() },
     ) {
         SettingsField("Nombre del Sorteo") {
             SettingsInput(name, { name = it }, placeholder = "Ej. La Primera, Lote-Real...")
         }
+        DrawScheduleField(
+            days = days,
+            lockedDay = lockedDay,
+            onChange = {
+                editedDays = it
+                error = ""
+            },
+        )
 
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             SettingsField("Hora del Sorteo", Modifier.weight(1f)) {
@@ -370,12 +491,13 @@ private fun DrawsFormModal(draw: Draw?, scope: CoroutineScope, onClose: () -> Un
         if (error.isNotEmpty()) SettingsErrorBox(error)
 
         Row(Modifier.padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            SettingsModalButton("Cancelar", onClose, Modifier.weight(1f), primary = false)
+            SettingsModalButton("Cancelar", onClose, Modifier.weight(1f), primary = false, enabled = !saving)
             SettingsModalButton(
-                if (draw != null) "Actualizar Sorteo" else "Crear Sorteo",
+                if (saving) "Guardando…" else if (draw != null) "Actualizar Sorteo" else "Crear Sorteo",
                 { submit() },
                 Modifier.weight(1f),
                 primary = true,
+                enabled = !saving,
             )
         }
     }

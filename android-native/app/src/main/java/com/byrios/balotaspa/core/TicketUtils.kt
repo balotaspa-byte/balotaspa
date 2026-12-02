@@ -134,7 +134,7 @@ fun cloneDrawEntryMap(drawEntries: List<DrawEntryGroup>): Map<String, List<Entry
 fun recalculateTicketPrizes(ticket: Ticket, drawMap: Map<String, Draw>, settings: AppSettings): Ticket {
     var totalPrize = 0.0
     val updatedGroups = normalizeTicketDrawEntries(ticket).map { group ->
-        val draw = drawMap[group.drawId]
+        val draw = drawMap[group.drawId]?.takeIf { ticket.drawDay == null || ticket.drawDay == it.resultDay }
         val updatedEntries = group.entries.map { entry ->
             var entryPrize = 0.0
             var winningPosition: String? = null
@@ -157,7 +157,9 @@ fun recalculateTicketPrizes(ticket: Ticket, drawMap: Map<String, Draw>, settings
 
     return ticket.copy(
         drawId = ticket.drawIds.firstOrNull(),
-        hasResults = updatedGroups.any { group -> drawMap[group.drawId]?.let(::hasCompleteDrawResults) == true },
+        hasResults = updatedGroups.any { group -> drawMap[group.drawId]?.let {
+            (ticket.drawDay == null || ticket.drawDay == it.resultDay) && hasCompleteDrawResults(it)
+        } == true },
         isWinner = totalPrize > 0,
         drawEntries = updatedGroups,
         entries = getTicketFlatEntries(ticket.copy(drawEntries = updatedGroups)),

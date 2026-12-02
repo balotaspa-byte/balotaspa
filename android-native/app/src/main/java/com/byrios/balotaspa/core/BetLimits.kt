@@ -178,7 +178,7 @@ fun saleUsageFromTickets(
 ): SaleUsage = tickets
     .filter { ticket ->
         ticket.id != excludedTicketId && (userId == null || ticket.userId == userId) &&
-            getBusinessDateForTimestamp(ticket.timestamp) == businessDate
+            ticket.reportingDate() == businessDate
     }
     .fold(SaleUsage()) { usage, ticket -> usage + ticketSaleUsage(ticket, drawId) }
 
@@ -199,7 +199,7 @@ fun saleCounterDeltas(previous: Ticket?, next: Ticket?): List<SaleCounterDelta> 
     val totals = LinkedHashMap<Pair<String, String>, SaleUsage>()
     fun apply(ticket: Ticket?, add: Boolean) {
         if (ticket == null) return
-        val businessDate = getBusinessDateForTimestamp(ticket.timestamp)
+        val businessDate = ticket.reportingDate()
         normalizeTicketDrawEntries(ticket).map { it.drawId }.distinct().forEach { drawId ->
             val key = drawId to businessDate
             val current = totals[key] ?: SaleUsage()

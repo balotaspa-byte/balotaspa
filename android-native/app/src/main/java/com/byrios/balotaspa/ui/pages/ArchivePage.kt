@@ -28,9 +28,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -49,19 +50,18 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.byrios.balotaspa.core.AppUser
 import com.byrios.balotaspa.core.ArchivedResults
 import com.byrios.balotaspa.core.Draw
-import com.byrios.balotaspa.core.RESULTS_ARCHIVE_COLLECTION
 import com.byrios.balotaspa.core.Ticket
 import com.byrios.balotaspa.core.UserRole
-import com.byrios.balotaspa.core.archivedResultsFromMap
 import com.byrios.balotaspa.core.formatAMPM
 import com.byrios.balotaspa.core.formatCurrency
 import com.byrios.balotaspa.core.formatPlayNumberForDisplay
-import com.byrios.balotaspa.core.getBusinessDate
 import com.byrios.balotaspa.core.getCustomerDisplayName
 import com.byrios.balotaspa.core.jsNumberToString
-import com.byrios.balotaspa.core.toBusinessMinutes
+import com.byrios.balotaspa.core.panamaDay
+import com.byrios.balotaspa.core.rememberMinuteTick
 import com.byrios.balotaspa.ui.Brand
 import com.byrios.balotaspa.ui.LIcon
 import com.byrios.balotaspa.ui.LocalStore
@@ -71,23 +71,24 @@ import com.byrios.balotaspa.ui.Tw
 import com.byrios.balotaspa.ui.TwSize
 import com.byrios.balotaspa.ui.WebSelect
 import com.byrios.balotaspa.ui.dashedBorder
-import com.byrios.balotaspa.ui.pages.archives.ArchiveDayEntry
 import com.byrios.balotaspa.ui.pages.archives.ArchiveRecord
+import com.byrios.balotaspa.ui.pages.archives.ArchiveScope
 import com.byrios.balotaspa.ui.pages.archives.archiveCreateTicket
-import com.byrios.balotaspa.ui.pages.archives.archiveDayFromSnapshot
-import com.byrios.balotaspa.ui.pages.archives.archiveRecordFromSnapshot
 import com.byrios.balotaspa.ui.pages.archives.archiveSafeNumber
+import com.byrios.balotaspa.ui.pages.archives.readArchivePeriod
+import com.byrios.balotaspa.ui.pages.archives.readArchiveSales
+import com.byrios.balotaspa.ui.pages.archives.readLegacyArchiveRecords
+import com.byrios.balotaspa.ui.pages.archives.readLegacyArchiveResults
 import com.byrios.balotaspa.ui.pages.reports.reportEsShortDate
 import com.byrios.balotaspa.ui.pages.reports.reportLocaleDate
 import com.byrios.balotaspa.ui.pages.ticket.TicketModal
 import com.byrios.balotaspa.ui.webText
-import com.google.firebase.firestore.FirebaseFirestore
-import com.google.firebase.firestore.Query
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneOffset
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import com.composables.icons.lucide.R as LR
 
 private data class ArchiveTicketToShare(val ticket: Ticket, val drawSnapshots: List<Draw>)
@@ -99,115 +100,73 @@ private fun archiveDateLabel(dateString: String): String {
     return reportEsShortDate(parsed)
 }
 
-/** Port of ArchivePage.tsx (Archivos). */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ArchivePage() {
-    val store = LocalStore.current
-    val currentUser = store.currentUser
-    val users = store.users
-    val isCEO = currentUser?.role == UserRole.CEO
+    val user = LocalStore.current.currentUser
+    if (user == null || user.id.isBlank() || user.status != "active") return
+    key(user.id, user.role) { ArchivePageContent(user) }
+}
 
-    var archives by remember { mutableStateOf<List<ArchiveDayEntry>>(emptyList()) }
-    var archiveRecords by remember { mutableStateOf<List<ArchiveRecord>>(emptyList()) }
-    var loading by remember { mutableStateOf(true) }
-    var recordsLoading by remember { mutableStateOf(false) }
-    var selectedUserId by rememberSaveable { mutableStateOf(currentUser?.id?.takeIf { it.isNotEmpty() } ?: "all") }
-    var selectedArchiveId by rememberSaveable { mutableStateOf<String?>(null) }
-    var expandedDrawId by rememberSaveable { mutableStateOf<String?>(null) }
-    var ticketToShare by remember { mutableStateOf<ArchiveTicketToShare?>(null) }
-    var showDatePicker by remember { mutableStateOf(false) }
+private data class ArchiveRead<T>(val data: T? = null, val loading: Boolean = true, val error: String? = null)
 
-    val today = getBusinessDate()
-    var singleDate by rememberSaveable { mutableStateOf(today) }
-
-    // Los resultados de días anteriores los guarda el Admin al cambiar el día (ver AppStore.archiveStaleResults).
-    var archivedResults by remember { mutableStateOf<List<ArchivedResults>>(emptyList()) }
-    var resultsLoading by remember { mutableStateOf(false) }
-    LaunchedEffect(isCEO, singleDate) {
-        if (!isCEO) {
-            archivedResults = emptyList()
-            resultsLoading = false
-            return@LaunchedEffect
-        }
-        resultsLoading = true
-        archivedResults = try {
-            FirebaseFirestore.getInstance().collection(RESULTS_ARCHIVE_COLLECTION)
-                .whereEqualTo("businessDate", singleDate)
-                .get()
-                .await()
-                .documents
-                .mapNotNull { archivedResultsFromMap(it.data ?: emptyMap()) }
-                .sortedBy { item -> item.drawTimeSort?.let(::toBusinessMinutes) ?: Int.MAX_VALUE }
+@Composable
+private fun <T> rememberArchiveRead(vararg inputs: Any?, failure: String, load: suspend () -> T): ArchiveRead<T> {
+    var state by remember(*inputs) { mutableStateOf(ArchiveRead<T>()) }
+    LaunchedEffect(*inputs) {
+        state = try {
+            ArchiveRead(data = withContext(Dispatchers.Default) { load() }, loading = false)
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
-            android.util.Log.e("ArchivePage", "Archived results load error", error)
-            emptyList()
+            android.util.Log.e("ArchivePage", failure, error)
+            ArchiveRead(loading = false, error = failure)
         }
-        resultsLoading = false
     }
+    return state
+}
 
-    DisposableEffect(currentUser?.id, currentUser?.role, selectedUserId) {
-        val user = currentUser
-        if (user == null) return@DisposableEffect onDispose { }
-        val archiveCollection = FirebaseFirestore.getInstance().collection("archivesDaily")
-        val query: Query = if (user.role == UserRole.CEO) {
-            if (selectedUserId == "all") archiveCollection.orderBy("businessDate", Query.Direction.DESCENDING)
-            else archiveCollection.whereEqualTo("userId", selectedUserId)
-        } else {
-            archiveCollection.whereEqualTo("userId", user.id)
-        }
-        loading = true
-        val registration = query.addSnapshotListener { snapshot, error ->
-            if (error != null || snapshot == null) {
-                android.util.Log.e("ArchivePage", "Archive load error", error)
-                archives = emptyList()
-                loading = false
-                return@addSnapshotListener
-            }
-            archives = snapshot.documents
-                .map { archiveDayFromSnapshot(it) }
-                .sortedByDescending { it.businessDate }
-            loading = false
-        }
-        onDispose { registration.remove() }
-    }
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ArchivePageContent(currentUser: AppUser) {
+    val store = LocalStore.current
+    val users = store.users
+    val isCEO = currentUser.role == UserRole.CEO
+    val tick = rememberMinuteTick(store.resumeTick)
+    val today = remember(tick) { panamaDay() }
+    var singleDate by rememberSaveable { mutableStateOf(LocalDate.ofEpochDay(today - 1).toString()) }
+    val date = remember(singleDate) { LocalDate.parse(singleDate) }
+    val expired = date.toEpochDay() < today
+    var selectedUserId by rememberSaveable { mutableStateOf(currentUser.id) }
+    val scope = remember(selectedUserId) { ArchiveScope(currentUser, selectedUserId) }
+    var selectedArchiveId by rememberSaveable(singleDate, scope.owner) { mutableStateOf<String?>(null) }
+    var showDatePicker by remember { mutableStateOf(false) }
+    var attempt by remember { mutableIntStateOf(0) }
+    val retry: () -> Unit = { attempt++ }
 
-    val selectedEntries = remember(archives, singleDate) { archives.filter { it.businessDate == singleDate } }
+    val periodRead = if (expired) rememberArchiveRead(date, attempt, failure = "No se pudo consultar la fecha del sorteo.") {
+        readArchivePeriod(date)
+    } else null
+    val periodResolved = periodRead != null && !periodRead.loading && periodRead.error == null
+    val period = periodRead?.data
+    val salesRead = if (periodResolved) rememberArchiveRead(date, scope, attempt, failure = "No se pudieron cargar las ventas archivadas.") {
+        readArchiveSales(date, scope, period)
+    } else null
+    val sales = salesRead?.data
+    val selectedEntries = sales?.entries.orEmpty()
     val selectedArchive = selectedEntries.firstOrNull { it.id == selectedArchiveId } ?: selectedEntries.firstOrNull()
-
-    LaunchedEffect(selectedEntries, selectedArchiveId) {
-        if (selectedEntries.isNotEmpty() && selectedEntries.none { it.id == selectedArchiveId }) {
-            selectedArchiveId = selectedEntries[0].id
+    var expandedDrawId by rememberSaveable(date.toEpochDay(), scope.owner, selectedArchive?.id) { mutableStateOf<String?>(null) }
+    var ticketToShare by remember(date, scope, selectedArchive?.id) { mutableStateOf<ArchiveTicketToShare?>(null) }
+    val legacyRecords = if (selectedArchive != null && period == null) {
+        rememberArchiveRead(date, scope, selectedArchive.id, attempt, failure = "No se pudieron cargar los tickets archivados.") {
+            readLegacyArchiveRecords(selectedArchive, scope)
         }
-    }
-
-    DisposableEffect(selectedArchive?.id, selectedArchive?.businessDate, selectedArchive?.userId) {
-        val archive = selectedArchive
-        if (archive == null) {
-            archiveRecords = emptyList()
-            recordsLoading = false
-            return@DisposableEffect onDispose { }
-        }
-        recordsLoading = true
-        val registration = FirebaseFirestore.getInstance().collection("archiveRecords")
-            .whereEqualTo("businessDate", archive.businessDate)
-            .whereEqualTo("userId", archive.userId)
-            .addSnapshotListener { snapshot, error ->
-                if (error != null || snapshot == null) {
-                    android.util.Log.e("ArchivePage", "Archive detail load error", error)
-                    archiveRecords = emptyList()
-                    recordsLoading = false
-                    return@addSnapshotListener
-                }
-                archiveRecords = snapshot.documents
-                    .mapNotNull { archiveRecordFromSnapshot(it) }
-                    .sortedByDescending { it.timestamp }
-                recordsLoading = false
-            }
-        onDispose { registration.remove() }
-    }
+    } else null
+    val archiveRecords = sales?.recordsByOwner?.get(selectedArchive?.userId) ?: legacyRecords?.data.orEmpty()
+    val legacyResults = if (periodResolved && period == null && isCEO) {
+        rememberArchiveRead(date, attempt, failure = "No se pudieron cargar los resultados archivados.") { readLegacyArchiveResults(date) }
+    } else null
+    val archivedResults = period?.archivedResults() ?: legacyResults?.data.orEmpty()
+    val loadError = periodRead?.error ?: salesRead?.error
 
     val accumulated = remember(selectedEntries) {
         var sales = 0.0
@@ -236,10 +195,15 @@ fun ArchivePage() {
                 if (isCEO) {
                     Column {
                         ArchiveLabel("Usuario")
-                        val options = listOf(SelectOption("all", "Todos los usuarios")) +
-                            users.map { SelectOption(it.id, "${it.name} · ${it.role.label}") }
+                        val options = buildList<SelectOption> {
+                            add(SelectOption("all", "Todos los usuarios"))
+                            (listOf(currentUser) + users).distinctBy { it.id }.forEach {
+                                add(SelectOption(it.id, "${it.name} · ${it.role.label}"))
+                            }
+                            if (none { it.value == selectedUserId }) add(SelectOption(selectedUserId, "Usuario archivado"))
+                        }
                         WebSelect(
-                            value = if (options.any { it.value == selectedUserId }) selectedUserId else "all",
+                            value = selectedUserId,
                             options = options,
                             onSelect = { selectedUserId = it },
                             modifier = Modifier.fillMaxWidth(),
@@ -271,8 +235,7 @@ fun ArchivePage() {
                 }
             }
 
-            // Archived results (Admin only; sellers cannot read the collection)
-            if (isCEO) {
+            if (periodResolved && (period != null || isCEO)) {
                 ArchiveCard(verticalSpacing = 8.dp) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Text(
@@ -283,15 +246,15 @@ fun ArchivePage() {
                         Text(archiveDateLabel(singleDate), style = webText(TwSize.x9, FontWeight.Bold, Tw.slate500))
                     }
                     when {
-                        resultsLoading -> ArchiveCenteredNote("Cargando resultados...")
+                        legacyResults?.error != null -> ArchiveError(legacyResults.error, retry)
+                        legacyResults?.loading == true -> ArchiveCenteredNote("Cargando resultados...")
                         archivedResults.isEmpty() -> ArchiveCenteredNote("Sin resultados archivados para esta fecha")
                         else -> archivedResults.forEach { ArchivedResultsRow(it) }
                     }
                 }
             }
 
-            // Selected summary
-            ArchiveCard {
+            if (sales != null) ArchiveCard {
                 Text(
                     "RESUMEN SELECCIONADO",
                     style = webText(TwSize.x9, FontWeight.Black, Tw.slate500, Tracking.widest),
@@ -320,8 +283,12 @@ fun ArchivePage() {
                         )
                         Text(archiveDateLabel(selectedArchive.businessDate), style = webText(TwSize.x9, FontWeight.Bold, Tw.slate500))
                     }
+                    if (isCEO && scope.owner == null) {
+                        Text(selectedArchive.userName, style = webText(TwSize.xs, FontWeight.Bold, Color.White))
+                    }
                     when {
-                        recordsLoading -> ArchiveCenteredNote("Cargando sorteos...")
+                        legacyRecords?.error != null -> ArchiveError(legacyRecords.error, retry)
+                        legacyRecords?.loading == true -> ArchiveCenteredNote("Cargando sorteos...")
                         selectedArchive.draws.isEmpty() -> ArchiveCenteredNote("Sin detalle por sorteo para esta fecha")
                         else -> selectedArchive.draws.forEach { draw ->
                             val isExpanded = expandedDrawId == draw.id
@@ -416,7 +383,11 @@ fun ArchivePage() {
             }
 
             when {
-                loading -> Box(Modifier.fillMaxWidth().padding(vertical = 80.dp), contentAlignment = Alignment.Center) {
+                !expired -> ArchiveCard {
+                    ArchiveCenteredNote("Disponible el ${archiveDateLabel(date.plusDays(1).toString())} a las 12:00 a. m. (hora de Panamá).")
+                }
+                loadError != null -> ArchiveCard { ArchiveError(loadError, retry) }
+                sales == null -> Box(Modifier.fillMaxWidth().padding(vertical = 80.dp), contentAlignment = Alignment.Center) {
                     ArchiveRingSpinner()
                 }
                 selectedEntries.isEmpty() -> Column(
@@ -443,7 +414,7 @@ fun ArchivePage() {
                         Modifier
                             .clip(shape)
                             .background(Brand.cardBg)
-                            .border(1.dp, Color.White.copy(alpha = 0.05f), shape)
+                            .border(1.dp, if (selectedArchive?.id == entry.id) Brand.primary else Color.White.copy(alpha = 0.05f), shape)
                             .clickable {
                                 selectedArchiveId = entry.id
                                 singleDate = entry.businessDate
@@ -550,6 +521,14 @@ private fun ArchiveCenteredNote(text: String) {
     )
 }
 
+@Composable
+private fun ArchiveError(message: String, onRetry: () -> Unit) {
+    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(message, style = webText(TwSize.xs, FontWeight.Bold, Tw.rose400), textAlign = TextAlign.Center)
+        TextButton(onClick = onRetry) { Text("Reintentar", style = webText(TwSize.xs, FontWeight.Bold, Brand.primary)) }
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ArchivedResultsRow(item: ArchivedResults) {
@@ -596,7 +575,8 @@ private fun ArchivedResultsRow(item: ArchivedResults) {
 @Composable
 private fun ArchiveRecordCard(record: ArchiveRecord, drawId: String, onShare: () -> Unit) {
     val group = record.drawEntries.firstOrNull { it.drawId == drawId } ?: return
-    val groupPrize = group.entries.sumOf { it.prize ?: 0.0 }
+    val groupPrize = record.ticketSnapshot.totalPrize?.takeIf { record.drawEntries.size == 1 }
+        ?: group.entries.sumOf { it.prize ?: 0.0 }
     val shape = RoundedCornerShape(8.dp)
     Column(
         Modifier
@@ -629,6 +609,10 @@ private fun ArchiveRecordCard(record: ArchiveRecord, drawId: String, onShare: ()
                     Text("V $${formatCurrency(group.subtotal)}", style = webText(TwSize.x9, FontWeight.Black, Color.White))
                     if (groupPrize > 0) {
                         Text("P $${formatCurrency(groupPrize)}", style = webText(TwSize.x9, FontWeight.Black, Tw.amber300))
+                        Text(
+                            if (record.ticketSnapshot.isPaid == true) "Pagado" else "Por pagar",
+                            style = webText(TwSize.x9, FontWeight.Bold, Tw.slate400),
+                        )
                     }
                 }
                 Spacer(Modifier.width(8.dp))

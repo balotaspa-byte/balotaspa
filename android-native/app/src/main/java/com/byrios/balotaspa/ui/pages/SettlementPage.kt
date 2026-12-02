@@ -112,7 +112,7 @@ fun SettlementPage() {
         settlementComputeStats(tickets, users, draws, settings, scope, scopeUserId, isCEO)
     }
     val isLiquidationPositive = stats.netProfit >= 0
-    val businessDate = getBusinessDate()
+    val businessDate = store.activeDrawDay?.let { LocalDate.ofEpochDay(it).toString() } ?: getBusinessDate()
 
     fun handleShareSettlementImage() {
         if (!isCEO) return

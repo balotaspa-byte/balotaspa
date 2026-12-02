@@ -7,7 +7,7 @@ import {
   runTransaction, setDoc, setLogLevel, updateDoc, where, writeBatch,
 } from 'firebase/firestore';
 
-const projectId = 'demo-balotaspa-access';
+const projectId = process.env.RULES_TEST_PROJECT || 'demo-balotaspa-access';
 let env;
 let now;
 const profile = (id, role = 'VENDEDOR', status = 'active') => ({
@@ -29,6 +29,7 @@ const seed = async data => env.withSecurityRulesDisabled(async context => {
 });
 
 before(async () => {
+  assert.match(projectId, /^demo-balotaspa-[a-z-]+$/, 'Use an isolated demo project, never production');
   assert.equal(process.env.FIRESTORE_EMULATOR_HOST, '127.0.0.1:8085', 'Run npm run test:rules; never use production');
   setLogLevel('silent');
   env = await initializeTestEnvironment({
@@ -86,6 +87,40 @@ test('seller can read only the operational draw and price data, never private co
   await assertFails(updateDoc(doc(db, 'draws/draw'), { results: ['07', '08', '09'] }));
   await assertFails(updateDoc(doc(db, 'gameSettings/general'), { pricePerTime: 0.01 }));
   await assertFails(setDoc(doc(db, 'drawAdminSettings/draw'), { excessThreshold: 0 }));
+});
+
+test('password recovery gates sales, archives and settings until a new password session', async () => {
+  const cutoff = Math.floor(now / 1000);
+  const session = auth_time => env.authenticatedContext('seller-a', { auth_time }).firestore();
+  await seed({ 'users/seller-a': { ...profile('seller-a'), passwordChangeRequired: true, passwordValidAfter: cutoff } });
+  const temporary = session(cutoff);
+  await assertSucceeds(getDoc(doc(temporary, 'users/seller-a')));
+  for (const path of ['draws/draw', 'tickets/own', 'archivesDaily/own-day', 'gameSettings/general']) {
+    await assertFails(getDoc(doc(temporary, path)));
+  }
+  await assertFails(setDoc(doc(temporary, 'tickets/new'), ticket('new')));
+  await assertFails(updateDoc(doc(temporary, 'users/seller-a'), { name: 'Pendiente', pin: '4321' }));
+  await assertFails(updateDoc(doc(temporary, 'users/seller-a'), { passwordChangeRequired: false }));
+  await seed({ 'users/seller-a': { ...profile('seller-a'), passwordChangeRequired: false, passwordValidAfter: cutoff + 1 } });
+  await assertFails(getDoc(doc(temporary, 'tickets/own')));
+  await assertSucceeds(getDoc(doc(session(cutoff + 1), 'tickets/own')));
+});
+
+test('even an admin client cannot create, clear or remove a pending password gate', async () => {
+  const db = dbFor('admin');
+  await seed({ 'users/seller-a': { ...profile('seller-a'), passwordChangeRequired: true, passwordValidAfter: 10, passwordResetLockUntil: 0 } });
+  const target = doc(db, 'users/seller-a');
+  for (const change of [{ passwordChangeRequired: false }, { passwordValidAfter: 0 }, { passwordResetLockUntil: deleteField() }, { role: 'CEO' }]) {
+    await assertFails(updateDoc(target, change));
+  }
+  await assertFails(setDoc(target, profile('seller-a')));
+  await assertFails(deleteDoc(target));
+  await assertFails(setDoc(doc(db, 'users/new'), { ...profile('new'), passwordChangeRequired: false }));
+  await assertSucceeds(updateDoc(target, { name: 'Nombre corregido' }));
+  for (const actor of [db, dbFor('seller-a')]) {
+    await assertFails(getDoc(doc(actor, 'privatePasswordRecovery/seller-a')));
+    await assertFails(setDoc(doc(actor, 'privatePasswordRecovery/seller-a'), { hash: 'untrusted' }));
+  }
 });
 
 test('seller ticket listener and QR queries are scoped to their UID, including absent live tickets', async () => {
@@ -175,6 +210,79 @@ test('archives and archived QR results are private to the seller and read-only',
   }
   await assertFails(getDocs(collection(db, 'archiveRecords')));
   await assertFails(getDocs(collection(db, 'archivesDaily')));
+});
+
+test('scheduled advance sales accumulate across days and only the active occurrence is writable', async () => {
+  const dayMs = 86400000;
+  const today = Math.floor((now - 18000000) / dayMs);
+  const midnight = day => day * dayMs + 18000000;
+  const active = today + 2;
+  const days = [today - 2, active, active + 5];
+  const draw = { isActive: true, scheduleDays: days, scheduleStart: midnight(today - 5), closeTimeSort: 0 };
+  await seed({
+    'draws/draw': draw,
+    'tickets/advance': { ...ticket('advance'), drawDay: active, timestamp: midnight(today - 1) },
+    'tickets/archived': { ...ticket('archived'), drawDay: today - 2, timestamp: midnight(today - 3) },
+    [`drawPeriods/${today - 2}`]: { drawDay: today - 2, drawId: 'draw' },
+  });
+  const seller = dbFor('seller-a');
+  await assertSucceeds(setDoc(doc(seller, 'tickets/new'), { ...ticket('new'), drawDay: active }));
+  await assertFails(setDoc(doc(seller, 'tickets/legacy'), ticket('legacy')));
+  await assertFails(setDoc(doc(seller, 'tickets/skip'), { ...ticket('skip'), drawDay: days[2] }));
+  await assertSucceeds(updateDoc(doc(seller, 'tickets/advance'), { customerName: 'Corregido' }));
+  await assertFails(updateDoc(doc(seller, 'tickets/advance'), { drawDay: days[2] }));
+  await assertFails(updateDoc(doc(dbFor('seller-b'), 'tickets/advance'), { customerName: 'Otro' }));
+  await assertFails(updateDoc(doc(seller, 'tickets/archived'), { customerName: 'Cambio', drawDay: active }));
+  await assertFails(deleteDoc(doc(seller, 'tickets/archived')));
+  await assertSucceeds(getDoc(doc(seller, `drawPeriods/${days[0]}`)));
+  await assertFails(updateDoc(doc(seller, `drawPeriods/${days[0]}`), { drawDay: active }));
+  await assertFails(getDoc(doc(dbFor('inactive'), `drawPeriods/${days[0]}`)));
+  await assertSucceeds(deleteDoc(doc(seller, 'tickets/advance')));
+});
+
+test('on the draw date results or the closing minute freeze sales; an exhausted calendar stays closed', async () => {
+  const today = Math.floor((now - 18000000) / 86400000);
+  const draw = { isActive: true, scheduleDays: [today], scheduleStart: now - 4 * 86400000 };
+  const seller = dbFor('seller-a');
+  const advance = { ...ticket('advance'), timestamp: now - 86400000, drawDay: today };
+  await seed({ 'draws/draw': { ...draw, closeTimeSort: 1440 }, 'tickets/advance': advance });
+  await assertSucceeds(updateDoc(doc(seller, 'tickets/advance'), { customerName: 'Cambio' }));
+  await assertSucceeds(setDoc(doc(seller, 'tickets/new'), { ...ticket('new'), drawDay: today }));
+  for (const fields of [
+    { closeTimeSort: 0 },
+    { closeTimeSort: 1440, results: ['12', '34', '56'], resultDay: today },
+    { closeTimeSort: 1440, scheduleDays: [today - 1] },
+  ]) {
+    await seed({ 'draws/draw': { ...draw, ...fields } });
+    await assertFails(setDoc(doc(seller, 'tickets/late'), { ...ticket('late'), drawDay: today }));
+    await assertFails(updateDoc(doc(seller, 'tickets/advance'), { customerName: 'Otro cambio' }));
+    await assertFails(deleteDoc(doc(seller, 'tickets/advance')));
+    await assertSucceeds(getDoc(doc(seller, 'tickets/advance')));
+  }
+});
+
+test('calendar results are saved and removed together with the historical occurrence', async () => {
+  const today = Math.floor((now - 18000000) / 86400000);
+  const db = dbFor('admin');
+  const drawRef = doc(db, 'draws/draw');
+  const periodRef = doc(db, `drawPeriods/${today}`);
+  const schedule = { scheduleDays: [today, today + 5], scheduleStart: now - 86400000, closeTimeSort: 0 };
+  await assertFails(updateDoc(drawRef, { ...schedule, scheduleDays: [today, today] }));
+  await assertSucceeds(updateDoc(drawRef, schedule));
+  await assertFails(updateDoc(drawRef, { scheduleDays: deleteField() }));
+  const results = ['12', '34', '56'];
+  const entered = { results, resultDay: today, resultsEnteredAt: now };
+  await assertFails(updateDoc(drawRef, entered));
+  const save = writeBatch(db);
+  save.update(drawRef, entered);
+  save.set(periodRef, { drawId: 'draw', drawDay: today, results });
+  await assertSucceeds(save.commit());
+  const clear = { results: deleteField(), resultDay: deleteField(), resultsEnteredAt: deleteField() };
+  await assertFails(updateDoc(drawRef, clear));
+  const remove = writeBatch(db);
+  remove.update(drawRef, clear);
+  remove.update(periodRef, { results: deleteField() });
+  await assertSucceeds(remove.commit());
 });
 
 test('anonymous, inactive, missing and unsupported profiles cannot access sales', async () => {

@@ -50,6 +50,15 @@ class ScannedTicketTest {
     }
 
     @Test
+    fun advanceQrUsesTheDrawDateInsteadOfTheSaleDate() {
+        val drawDay = java.time.LocalDate.parse("2026-03-10").toEpochDay()
+        val advance = live.copy(data = ticket + ("drawDay" to drawDay))
+        assertEquals(false, resolveScannedTicket("abc123", advance, emptyList(), "2026-03-07", drawDay - 3).useStoredPrizes)
+        assertEquals(false, resolveScannedTicket("abc123", advance, emptyList(), "2026-03-10", drawDay).useStoredPrizes)
+        assertEquals(true, resolveScannedTicket("abc123", advance, emptyList(), "2026-03-10", drawDay + 1).useStoredPrizes)
+    }
+
+    @Test
     fun archivedTicketsKeepTheirPrizesAndDrawSnapshots() {
         val historical = resolveScannedTicket("abc123", null, listOf(archived), "2026-03-06")
         assertEquals(true, historical.useStoredPrizes)

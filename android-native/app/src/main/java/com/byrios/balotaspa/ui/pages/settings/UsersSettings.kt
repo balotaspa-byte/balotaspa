@@ -33,8 +33,10 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.byrios.balotaspa.core.AppUser
+import com.byrios.balotaspa.core.PASSWORD_SERVICE_SETUP
 import com.byrios.balotaspa.core.SaleLimits
 import com.byrios.balotaspa.core.StoreException
+import com.byrios.balotaspa.core.TEMPORARY_PASSWORD
 import com.byrios.balotaspa.core.UserRole
 import com.byrios.balotaspa.core.UserSaleLimits
 import com.byrios.balotaspa.ui.LIcon
@@ -75,6 +77,7 @@ private fun usersShareCredentials(context: Context, username: String, password: 
         Share.shareText(context, text, "Credenciales BalotasPa")
         UsersShareResult.SHARED
     } catch (e: Exception) {
+        if (password != null) return UsersShareResult.FAILED
         try {
             val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             clipboard.setPrimaryClip(ClipData.newPlainText("Credenciales BalotasPa", text))
@@ -112,6 +115,9 @@ internal fun SettingsUsersSection() {
     var pendingAction by remember { mutableStateOf<(() -> Unit)?>(null) }
     var savingUserId by remember { mutableStateOf<String?>(null) }
     var updateError by remember { mutableStateOf<String?>(null) }
+    var resetTarget by remember { mutableStateOf<AppUser?>(null) }
+    var resetting by remember { mutableStateOf(false) }
+    var resetResult by remember { mutableStateOf<String?>(null) }
 
     if (currentUser == null || currentUser.role != UserRole.CEO) return
 
@@ -226,6 +232,14 @@ internal fun SettingsUsersSection() {
                             onDelete = { confirmDelete = user.id },
                         )
                     }
+                    if (user.role == UserRole.VENDEDOR && active) {
+                        WebButton(
+                            "Restablecer contraseña",
+                            { resetTarget = user; resetResult = null },
+                            modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                            height = 36.dp, textSize = TwSize.xs,
+                        )
+                    }
                     if (confirmDelete == user.id) {
                         UsersDeleteConfirm(
                             onCancel = { confirmDelete = null },
@@ -239,6 +253,48 @@ internal fun SettingsUsersSection() {
 
     if (isAddingUser) {
         UsersAddUserModal(onDone = { isAddingUser = false })
+    }
+
+    resetTarget?.let { target ->
+        val close: () -> Unit = {
+            if (!resetting) {
+                resetResult = null
+                resetTarget = null
+            }
+        }
+        SettingsFormModal("Restablecer contraseña", LR.drawable.lucide_ic_lock, close) {
+            Text("@${target.username}", style = webText(TwSize.sm, FontWeight.Bold, Color.White))
+            val result = resetResult
+            Text(
+                result ?: "El vendedor usará $TEMPORARY_PASSWORD y un código privado para elegir su nueva contraseña. " +
+                    "Confirma la identidad del vendedor antes de continuar. $PASSWORD_SERVICE_SETUP",
+                style = webText(TwSize.sm, FontWeight.Normal, Tw.slate200),
+            )
+            if (result == null) {
+                SettingsModalButton(
+                    if (resetting) "Restableciendo…" else "Confirmar con mi PIN",
+                    {
+                        if (!resetting) pendingAction = {
+                            resetting = true
+                            scope.launch {
+                                try {
+                                    val receipt = store.resetUserPassword(target.id)
+                                    resetResult = "Temporal: $TEMPORARY_PASSWORD\nCódigo privado: ${receipt.code}\n\n" +
+                                        "Válido ${receipt.minutes} minutos y para un solo uso. Entrega ambos en privado al vendedor. " +
+                                        "Debe escribir su usuario y la temporal, elegir «Usar contraseña temporal» y poner el código y una contraseña nueva."
+                                } catch (e: StoreException) {
+                                    resetResult = e.message ?: "El servidor no confirmó el cambio."
+                                } finally {
+                                    resetting = false
+                                }
+                            }
+                        }
+                    },
+                    Modifier.fillMaxWidth(), primary = true, enabled = !resetting,
+                )
+            }
+            SettingsModalButton("Cerrar", close, Modifier.fillMaxWidth(), primary = false, enabled = !resetting)
+        }
     }
 
     if (pendingAction != null) {
@@ -477,7 +533,7 @@ private fun UsersAddUserModal(onDone: () -> Unit) {
     var role by remember { mutableStateOf(UserRole.VENDEDOR) }
     var error by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(false) }
-    var password by remember { mutableStateOf("123456") }
+    var password by remember { mutableStateOf("") }
     var created by remember { mutableStateOf<Pair<String, String>?>(null) }
     var shareStatus by remember { mutableStateOf<String?>(null) }
 
