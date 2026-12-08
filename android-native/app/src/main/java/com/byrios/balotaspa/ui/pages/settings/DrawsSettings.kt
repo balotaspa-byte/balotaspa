@@ -106,6 +106,24 @@ internal fun SettingsDrawsSection() {
                         today = today,
                         onToggle = { runAction { store.updateDraw(draw.id, mapOf("isActive" to !draw.isActive)) } },
                         onEdit = { openModal(draw) },
+                        onTransfer = { targetDay ->
+                            val fromDay = draw.saleTransferFromDay ?: draw.currentDrawDay(today)
+                            val targetDate = formatDrawDay(targetDay)
+                            val sourceDate = fromDay?.let(::formatDrawDay) ?: "la fecha actual"
+                            val message = if (draw.saleTransferFromDay != null) {
+                                "El traslado de $sourceDate a $targetDate quedó pendiente. ¿Quieres completarlo?"
+                            } else {
+                                "Se trasladarán todas las ventas de $sourceDate a $targetDate. Los tickets conservarán sus demás datos. Durante el proceso se pausarán las ventas."
+                            }
+                            Dialogs.confirm(message) { confirmed ->
+                                if (confirmed) {
+                                    runAction {
+                                        val moved = store.transferSalesToDate(draw.id, targetDay)
+                                        Dialogs.alert("Traslado completado. Ventas trasladadas en este intento: $moved.")
+                                    }
+                                }
+                            }
+                        },
                         onDelete = {
                             Dialogs.confirm(
                                 "¿Estás seguro de que quieres eliminar el sorteo \"${draw.name}\"? Esta acción no se puede deshacer.",
@@ -142,7 +160,15 @@ internal fun SettingsDrawsSection() {
 }
 
 @Composable
-private fun DrawsSettingsRow(draw: Draw, today: Long, onToggle: () -> Unit, onEdit: () -> Unit, onDelete: () -> Unit) {
+private fun DrawsSettingsRow(
+    draw: Draw,
+    today: Long,
+    onToggle: () -> Unit,
+    onEdit: () -> Unit,
+    onTransfer: (Long) -> Unit,
+    onDelete: () -> Unit,
+) {
+    val context = LocalContext.current
     val shape = RoundedCornerShape(16.dp)
     Row(
         Modifier
@@ -199,6 +225,29 @@ private fun DrawsSettingsRow(draw: Draw, today: Long, onToggle: () -> Unit, onEd
                 },
                 style = webText(TwSize.xs, FontWeight.Bold, Tw.slate300),
             )
+            val transferFrom = draw.saleTransferFromDay ?: draw.currentDrawDay(today)
+            SettingsPermissionGuard(allowedRoles = listOf(UserRole.CEO)) {
+                if (draw.saleTransferFromDay != null || (draw.isActive && transferFrom != null)) {
+                    Spacer(Modifier.height(6.dp))
+                    SettingsModalButton(
+                        if (draw.saleTransferFromDay != null) "Completar traslado pendiente"
+                        else "Trasladar todas las ventas",
+                        onClick = {
+                            val pendingTarget = draw.saleTransferToDay
+                            if (pendingTarget != null) {
+                                onTransfer(pendingTarget)
+                            } else {
+                                chooseSalesTransferDate(context, draw, today, onTransfer)
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        primary = false,
+                        height = 32.dp,
+                        textSize = TwSize.xxs,
+                        icon = LR.drawable.lucide_ic_calendar,
+                    )
+                }
+            }
         }
 
         SettingsPermissionGuard(
@@ -211,23 +260,47 @@ private fun DrawsSettingsRow(draw: Draw, today: Long, onToggle: () -> Unit, onEd
                 )
             },
         ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                WebClickable(Modifier.clip(RoundedCornerShape(8.dp)).padding(8.dp), pressedScale = 0.9f, onClick = onToggle) {
-                    LIcon(
-                        if (draw.isActive) LR.drawable.lucide_ic_toggle_right else LR.drawable.lucide_ic_toggle_left,
-                        size = 24.dp,
-                        tint = if (draw.isActive) Tw.slate300 else Tw.slate600,
-                    )
-                }
-                WebClickable(Modifier.clip(RoundedCornerShape(8.dp)).padding(8.dp), onClick = onEdit) {
-                    LIcon(LR.drawable.lucide_ic_pen, size = 16.dp, tint = Tw.slate500)
-                }
-                WebClickable(Modifier.clip(RoundedCornerShape(8.dp)).padding(8.dp), onClick = onDelete) {
-                    LIcon(LR.drawable.lucide_ic_trash_2, size = 16.dp, tint = Tw.slate600)
+            if (draw.saleTransferFromDay == null) {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    WebClickable(Modifier.clip(RoundedCornerShape(8.dp)).padding(8.dp), pressedScale = 0.9f, onClick = onToggle) {
+                        LIcon(
+                            if (draw.isActive) LR.drawable.lucide_ic_toggle_right else LR.drawable.lucide_ic_toggle_left,
+                            size = 24.dp,
+                            tint = if (draw.isActive) Tw.slate300 else Tw.slate600,
+                        )
+                    }
+                    WebClickable(Modifier.clip(RoundedCornerShape(8.dp)).padding(8.dp), onClick = onEdit) {
+                        LIcon(LR.drawable.lucide_ic_pen, size = 16.dp, tint = Tw.slate500)
+                    }
+                    WebClickable(Modifier.clip(RoundedCornerShape(8.dp)).padding(8.dp), onClick = onDelete) {
+                        LIcon(LR.drawable.lucide_ic_trash_2, size = 16.dp, tint = Tw.slate600)
+                    }
                 }
             }
         }
     }
+}
+
+private fun chooseSalesTransferDate(context: Context, draw: Draw, today: Long, onPicked: (Long) -> Unit) {
+    val fromDay = draw.currentDrawDay(today) ?: return
+    val minimum = fromDay + 1
+    val nextDay = draw.scheduleDays.orEmpty().firstOrNull { it > fromDay && it >= today }
+    val initial = nextDay ?: minimum
+    val initialDate = LocalDate.ofEpochDay(initial)
+    DatePickerDialog(
+        context,
+        { _, year, month, dayOfMonth ->
+            onPicked(LocalDate.of(year, month + 1, dayOfMonth).toEpochDay())
+        },
+        initialDate.year,
+        initialDate.monthValue - 1,
+        initialDate.dayOfMonth,
+    ).apply {
+        datePicker.minDate = LocalDate.ofEpochDay(minimum).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
+        if (nextDay != null) {
+            datePicker.maxDate = LocalDate.ofEpochDay(nextDay).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
+        }
+    }.show()
 }
 
 private fun drawsPickTime(context: Context, current: String, onPicked: (String) -> Unit) {

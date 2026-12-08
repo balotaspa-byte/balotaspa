@@ -102,6 +102,10 @@ data class Draw(
     val scheduleDays: List<Long>? = null,
     val scheduleStart: Long? = null,
     val resultDay: Long? = null,
+    val saleTransferFromDay: Long? = null,
+    val saleTransferToDay: Long? = null,
+    val saleTransferStartAt: Long? = null,
+    val saleTransferEndAt: Long? = null,
 ) {
     val isSpecial: Boolean get() = drawType == "special"
 }
@@ -224,7 +228,14 @@ data class AppUser(
 )
 
 fun Draw.toPublicFirestore(): Map<String, Any?> =
-    copy(excessBaseline = null, excessThreshold = null).toFirestore()
+    copy(
+        excessBaseline = null,
+        excessThreshold = null,
+        saleTransferFromDay = null,
+        saleTransferToDay = null,
+        saleTransferStartAt = null,
+        saleTransferEndAt = null,
+    ).toFirestore()
 
 // Only the threshold editor writes this field; a regular draw edit must not overwrite it.
 internal const val REPORT_THRESHOLD_FIELD = "reportExcessThreshold"
@@ -334,6 +345,10 @@ fun Draw.toFirestore(): Map<String, Any?> = buildMap<String, Any?> {
     putIfNotNull("scheduleDays", scheduleDays)
     putIfNotNull("scheduleStart", scheduleStart)
     putIfNotNull("resultDay", resultDay)
+    putIfNotNull("saleTransferFromDay", saleTransferFromDay)
+    putIfNotNull("saleTransferToDay", saleTransferToDay)
+    putIfNotNull("saleTransferStartAt", saleTransferStartAt)
+    putIfNotNull("saleTransferEndAt", saleTransferEndAt)
     putIfNotNull("drawType", drawType)
     put("name", name)
     put("drawTime", drawTime)
@@ -370,6 +385,10 @@ fun drawFromMap(id: String, data: Map<String, Any?>): Draw? = runCatching {
         scheduleDays = asList(data["scheduleDays"])?.map { (it as Number).toLong() },
         scheduleStart = millisOf(data["scheduleStart"]),
         resultDay = (data["resultDay"] as? Number)?.toLong(),
+        saleTransferFromDay = (data["saleTransferFromDay"] as? Number)?.toLong(),
+        saleTransferToDay = (data["saleTransferToDay"] as? Number)?.toLong(),
+        saleTransferStartAt = millisOf(data["saleTransferStartAt"]),
+        saleTransferEndAt = millisOf(data["saleTransferEndAt"]),
         drawType = asString(data["drawType"]),
         name = asString(data["name"]) ?: "",
         drawTime = asString(data["drawTime"]) ?: "",

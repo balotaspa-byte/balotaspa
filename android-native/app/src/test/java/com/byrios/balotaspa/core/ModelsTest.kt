@@ -74,6 +74,10 @@ class ModelsTest {
             updatedAt = 1_700_000_050_000L,
             createdBy = "ceo",
             updatedBy = "ceo",
+            saleTransferFromDay = 20_600L,
+            saleTransferToDay = 20_602L,
+            saleTransferStartAt = 1_779_840_000_000L,
+            saleTransferEndAt = 1_780_012_800_000L,
         )
         assertEquals(draw, drawFromMap("d1", draw.toFirestore()))
     }
@@ -86,11 +90,27 @@ class ModelsTest {
             results = listOf("07", "08", "09"),
             excessBaseline = mapOf("global" to mapOf("07" to 30.0)),
             excessThreshold = 50.0,
+            saleTransferFromDay = 20_600L,
+            saleTransferToDay = 20_602L,
+            saleTransferStartAt = 1_779_840_000_000L,
+            saleTransferEndAt = 1_780_012_800_000L,
         )
         val data = draw.toPublicFirestore()
         assertFalse(data.containsKey("excessBaseline"))
         assertFalse(data.containsKey("excessThreshold"))
-        assertEquals(draw.copy(excessBaseline = null, excessThreshold = null), drawFromMap(draw.id, data))
+        assertFalse(data.containsKey("saleTransferFromDay"))
+        assertFalse(data.containsKey("saleTransferToDay"))
+        assertEquals(
+            draw.copy(
+                excessBaseline = null,
+                excessThreshold = null,
+                saleTransferFromDay = null,
+                saleTransferToDay = null,
+                saleTransferStartAt = null,
+                saleTransferEndAt = null,
+            ),
+            drawFromMap(draw.id, data),
+        )
     }
 
     @Test

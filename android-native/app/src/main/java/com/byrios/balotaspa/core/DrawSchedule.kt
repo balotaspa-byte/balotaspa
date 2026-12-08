@@ -38,6 +38,36 @@ internal fun Draw.windowFor(day: Long): SalesWindow {
     return SalesWindow(start, panamaMidnight(day + 1), id, day)
 }
 
+internal data class SalesDateTransferPlan(
+    val fromDay: Long,
+    val toDay: Long,
+    val scheduleDays: List<Long>,
+    val scheduleStart: Long,
+)
+
+internal fun planSalesDateTransfer(
+    draw: Draw,
+    fromDay: Long,
+    toDay: Long,
+    today: Long,
+    allowPastTarget: Boolean = false,
+): SalesDateTransferPlan {
+    val days = draw.scheduleDays ?: throw StoreException("El sorteo no tiene un calendario programado.")
+    if (fromDay !in days) throw StoreException("La fecha actual ya no está en el calendario.")
+    if (toDay <= fromDay || (!allowPastTarget && toDay < today)) {
+        throw StoreException("Elige una fecha posterior a la fecha actual del sorteo.")
+    }
+    val nextDay = days.filter { it >= today && it > fromDay }.minOrNull()
+    if (nextDay != null && toDay > nextDay) {
+        throw StoreException("La nueva fecha no puede pasar de la siguiente fecha programada.")
+    }
+    val scheduleDays = (days.filter { it >= today && it != fromDay } + toDay).distinct().sorted()
+    if (scheduleDays.isEmpty() || scheduleDays.size > 5) {
+        throw StoreException("No se pudo ajustar el calendario del sorteo.")
+    }
+    return SalesDateTransferPlan(fromDay, toDay, scheduleDays, draw.windowFor(fromDay).start)
+}
+
 internal fun salesWindow(draws: List<Draw>, now: Long = ServerTime.now()): SalesWindow? {
     val draw = draws.firstOrNull { isRegularDraw(it) && it.scheduleDays != null }
     if (draw != null) return draw.currentDrawDay(panamaDay(now))?.let(draw::windowFor)

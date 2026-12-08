@@ -899,6 +899,9 @@ class AppStore(context: Context) {
      */
     suspend fun updateDraw(id: String, changes: Map<String, Any?>) {
         requireAdmin()
+        if (changes.keys.any { it.startsWith("saleTransfer") }) {
+            throw StoreException("El traslado de fecha solo se puede ejecutar desde la opción del sorteo.")
+        }
         if ("scheduleDays" in changes) {
             val days = (changes["scheduleDays"] as? List<*>)?.map { (it as Number).toLong() }
                 ?: throw StoreException("Selecciona las fechas del sorteo.")
@@ -907,6 +910,9 @@ class AppStore(context: Context) {
         }
         if (changes.keys.any { it == "excessBaseline" || it == "excessThreshold" }) {
             throw StoreException("Los excedentes se guardan en la configuración privada del administrador.")
+        }
+        if (draws.firstOrNull { it.id == id }?.saleTransferFromDay != null) {
+            throw StoreException("Completa el traslado pendiente antes de editar el sorteo.")
         }
         guarded("No se pudo actualizar el sorteo.") {
             db.collection("draws").document(id).set(firestoreChanges(changes), SetOptions.merge()).await()
@@ -923,6 +929,9 @@ class AppStore(context: Context) {
 
     suspend fun deleteDraw(id: String) {
         requireAdmin()
+        if (draws.firstOrNull { it.id == id }?.saleTransferFromDay != null) {
+            throw StoreException("Completa el traslado pendiente antes de eliminar el sorteo.")
+        }
         if (draws.firstOrNull { it.id == id }?.currentDrawDay() != null) {
             throw StoreException("No se puede eliminar un sorteo con fechas pendientes.")
         }
@@ -945,6 +954,9 @@ class AppStore(context: Context) {
                 val previous = snapshot.data?.let { drawFromMap(id, it) }
                 if (creating == snapshot.exists() || previous?.scheduleDays != observed) {
                     throw StoreException("El sorteo cambió. Vuelve a abrir sus ajustes.")
+                }
+                if (previous?.saleTransferFromDay != null) {
+                    throw StoreException("Completa el traslado pendiente antes de editar el calendario.")
                 }
                 val now = ServerTime.now()
                 val today = panamaDay(now)
@@ -990,6 +1002,196 @@ class AppStore(context: Context) {
                 }
             }.await()
         }
+    }
+
+    /**
+     * Reassigns every live ticket in the active draw period to a later date. A marker on the draw
+     * freezes new sales and makes interrupted batches resumable without changing any other ticket field.
+     */
+    suspend fun transferSalesToDate(drawId: String, targetDay: Long): Int {
+        requireAdmin()
+        val drawRef = db.collection("draws").document(drawId)
+        val prepared = guarded("No se pudo iniciar el traslado de fecha.") {
+            db.runTransaction { tx ->
+                val snapshot = tx.get(drawRef)
+                val latest = snapshot.data?.let { drawFromMap(drawId, it) }
+                    ?: throw StoreException("Sorteo no encontrado: $drawId")
+                val fromDay = latest.saleTransferFromDay
+                val pendingToDay = latest.saleTransferToDay
+                if ((fromDay == null) != (pendingToDay == null)) {
+                    throw StoreException("El traslado quedó incompleto. Contacta al administrador.")
+                }
+                val plan = if (fromDay != null && pendingToDay != null) {
+                    if (pendingToDay != targetDay) throw StoreException("Hay otro traslado pendiente para este sorteo.")
+                    planSalesDateTransfer(latest, fromDay, pendingToDay, panamaDay(), allowPastTarget = true)
+                } else {
+                    val activeDay = latest.currentDrawDay()
+                        ?: throw StoreException("No hay una fecha de sorteo en curso para trasladar.")
+                    if (!latest.isActive) throw StoreException("Activa el sorteo antes de trasladar sus ventas.")
+                    if (latest.results.orEmpty().isNotEmpty()) {
+                        throw StoreException("Quita primero los resultados de la fecha en curso.")
+                    }
+                    planSalesDateTransfer(latest, activeDay, targetDay, panamaDay())
+                }
+                val sourcePeriodRef = db.collection("drawPeriods").document(plan.fromDay.toString())
+                val targetPeriodRef = db.collection("drawPeriods").document(plan.toDay.toString())
+                val sourcePeriod = tx.get(sourcePeriodRef)
+                val targetPeriod = tx.get(targetPeriodRef)
+                if ((sourcePeriod.get("results") as? List<*>)?.isNotEmpty() == true ||
+                    (targetPeriod.get("results") as? List<*>)?.isNotEmpty() == true
+                ) {
+                    throw StoreException("No se pueden trasladar ventas de una fecha con resultados registrados.")
+                }
+                if (fromDay == null) {
+                    if (latest.currentDrawDay() != plan.fromDay) {
+                        throw StoreException("La fecha del sorteo cambió. Vuelve a intentarlo.")
+                    }
+                    val window = latest.windowFor(plan.fromDay)
+                    tx.update(
+                        drawRef,
+                        mapOf(
+                            "saleTransferFromDay" to plan.fromDay,
+                            "saleTransferToDay" to plan.toDay,
+                            "saleTransferStartAt" to window.start,
+                            "saleTransferEndAt" to window.end,
+                        ),
+                    )
+                }
+                latest to plan
+            }.await()
+        }
+        val (draw, plan) = prepared
+        draws = draws.map { current ->
+            if (current.id == drawId) {
+                current.copy(
+                    saleTransferFromDay = plan.fromDay,
+                    saleTransferToDay = plan.toDay,
+                    saleTransferStartAt = draw.windowFor(plan.fromDay).start,
+                    saleTransferEndAt = draw.windowFor(plan.fromDay).end,
+                )
+            } else current
+        }
+        val window = draw.windowFor(plan.fromDay)
+        val ticketQuery = db.collection("tickets")
+            .whereGreaterThanOrEqualTo("timestamp", window.start)
+            .whereLessThan("timestamp", window.end)
+
+        val sourcePeriodTickets = guarded("No se pudieron consultar las ventas de la fecha.") {
+            ticketQuery.get(Source.SERVER).await().documents.filter { document ->
+                val ticket = document.data?.let { ticketFromMap(document.id, it) } ?: return@filter false
+                (drawId in ticket.drawIds || ticket.drawId == drawId) &&
+                    (ticket.drawDay == null || ticket.drawDay == plan.fromDay || ticket.drawDay == plan.toDay)
+            }
+        }
+        val sourceTickets = sourcePeriodTickets.filter { document ->
+            val ticket = document.data?.let { ticketFromMap(document.id, it) } ?: return@filter false
+            ticket.drawDay == null || ticket.drawDay == plan.fromDay
+        }
+        sourceTickets.chunked(400).forEach { chunk ->
+            guarded("No se pudieron trasladar todas las ventas. Vuelve a intentar para completar el proceso.") {
+                val batch = db.batch()
+                chunk.forEach { document ->
+                    batch.update(document.reference, "drawDay", plan.toDay)
+                }
+                batch.commit().await()
+            }
+        }
+
+        val remainingTickets = guarded("No se pudo verificar el traslado de las ventas.") {
+            ticketQuery.get(Source.SERVER).await().documents.any { document ->
+                val ticket = document.data?.let { ticketFromMap(document.id, it) } ?: return@any false
+                (drawId in ticket.drawIds || ticket.drawId == drawId) &&
+                    (ticket.drawDay == null || ticket.drawDay == plan.fromDay)
+            }
+        }
+        if (remainingTickets) {
+            throw StoreException("Quedan ventas pendientes de trasladar. Vuelve a intentar.")
+        }
+
+        val completedPlan = guarded("Las ventas se trasladaron, pero no se pudo finalizar el calendario. Vuelve a intentar.") {
+            db.runTransaction<SalesDateTransferPlan> { tx ->
+                val currentSnapshot = tx.get(drawRef)
+                val current = currentSnapshot.data?.let { drawFromMap(drawId, it) }
+                    ?: throw StoreException("Sorteo no encontrado: $drawId")
+                if (current.saleTransferFromDay != plan.fromDay || current.saleTransferToDay != plan.toDay) {
+                    throw StoreException("El traslado cambió mientras se procesaba. Vuelve a intentar.")
+                }
+                val finalPlan = planSalesDateTransfer(current, plan.fromDay, plan.toDay, panamaDay(), allowPastTarget = true)
+                val periods = db.collection("drawPeriods")
+                val sourcePeriodRef = periods.document(plan.fromDay.toString())
+                val targetPeriodRef = periods.document(plan.toDay.toString())
+                val sourcePeriod = tx.get(sourcePeriodRef)
+                val targetPeriod = tx.get(targetPeriodRef)
+                val counters = db.collection(SALE_COUNTERS_COLLECTION)
+                val sourceDate = java.time.LocalDate.ofEpochDay(plan.fromDay).toString()
+                val targetDate = java.time.LocalDate.ofEpochDay(plan.toDay).toString()
+                val sourceCounterRef = counters.document(saleCounterId(drawId, sourceDate))
+                val targetCounterRef = counters.document(saleCounterId(drawId, targetDate))
+                val sourceCounter = tx.get(sourceCounterRef)
+                val targetCounter = tx.get(targetCounterRef)
+                val privateRef = db.collection("drawAdminSettings").document(drawId)
+                val privateSettings = tx.get(privateRef)
+                if ((sourcePeriod.get("results") as? List<*>)?.isNotEmpty() == true ||
+                    (targetPeriod.get("results") as? List<*>)?.isNotEmpty() == true
+                ) {
+                    throw StoreException("No se pueden trasladar ventas de una fecha con resultados registrados.")
+                }
+
+                tx.update(
+                    drawRef,
+                    mapOf(
+                        "scheduleDays" to finalPlan.scheduleDays,
+                        "scheduleStart" to finalPlan.scheduleStart,
+                        "saleTransferFromDay" to FieldValue.delete(),
+                        "saleTransferToDay" to FieldValue.delete(),
+                        "saleTransferStartAt" to FieldValue.delete(),
+                        "saleTransferEndAt" to FieldValue.delete(),
+                    ),
+                )
+                tx.delete(sourcePeriodRef)
+                tx.set(
+                    targetPeriodRef,
+                    mapOf(
+                        "drawId" to drawId,
+                        "drawDay" to plan.toDay,
+                        "drawName" to current.name,
+                        "drawTime" to current.drawTime,
+                        "startAt" to finalPlan.scheduleStart,
+                        "endAt" to panamaMidnight(plan.toDay + 1),
+                    ),
+                    SetOptions.merge(),
+                )
+                if (sourceCounter.exists() || targetCounter.exists()) {
+                    val usage = saleUsageFromCounter(sourceCounter.data) + saleUsageFromCounter(targetCounter.data)
+                    tx.set(
+                        targetCounterRef,
+                        mapOf(
+                            "drawId" to drawId,
+                            "businessDate" to targetDate,
+                            "numbers" to usage.byNumber.mapValues { (_, pieces) -> firestoreNumber(pieces) },
+                        ),
+                    )
+                    tx.delete(sourceCounterRef)
+                }
+                if (privateSettings.exists() && (privateSettings.get("baselineDay") as? Number)?.toLong() == plan.fromDay) {
+                    tx.update(privateRef, "baselineDay", plan.toDay)
+                }
+                finalPlan
+            }.await()
+        }
+        draws = draws.map { current ->
+            if (current.id == drawId) {
+                current.copy(
+                    scheduleDays = completedPlan.scheduleDays,
+                    scheduleStart = completedPlan.scheduleStart,
+                    saleTransferFromDay = null,
+                    saleTransferToDay = null,
+                    saleTransferStartAt = null,
+                    saleTransferEndAt = null,
+                )
+            } else current
+        }
+        return sourcePeriodTickets.size
     }
 
     // Older releases stored the default beside the private cuts. Move only the default once.

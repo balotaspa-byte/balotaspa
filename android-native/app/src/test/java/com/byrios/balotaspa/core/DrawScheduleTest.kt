@@ -54,6 +54,35 @@ class DrawScheduleTest {
         }
     }
 
+    @Test fun transferMovesTheActiveDateWithoutChangingItsSalesWindow() {
+        val today = first - 1
+        val plan = planSalesDateTransfer(draw, first, first + 2, today)
+        assertEquals(listOf(first + 2, second), plan.scheduleDays)
+        assertEquals(draw.windowFor(first).start, plan.scheduleStart)
+
+        val merged = planSalesDateTransfer(draw, first, second, today)
+        assertEquals(listOf(second), merged.scheduleDays)
+        assertEquals(draw.windowFor(first).start, merged.scheduleStart)
+    }
+
+    @Test fun transferCannotMoveSalesBackwardsOrPastTheNextScheduledDate() {
+        assertThrows(StoreException::class.java) {
+            planSalesDateTransfer(draw, first, first - 1, first - 1)
+        }
+        assertThrows(StoreException::class.java) {
+            planSalesDateTransfer(draw, first, second + 1, first - 1)
+        }
+        assertThrows(StoreException::class.java) {
+            planSalesDateTransfer(draw, first, second, second + 1)
+        }
+    }
+
+    @Test fun aPendingTransferCanFinishAfterItsTargetDateHasPassed() {
+        val plan = planSalesDateTransfer(draw, first, first + 2, second, allowPastTarget = true)
+        assertEquals(listOf(first + 2, second), plan.scheduleDays)
+        assertEquals(draw.windowFor(first).start, plan.scheduleStart)
+    }
+
     @Test fun pendingDrawIsSelectableWithoutSalesButPublishingWaitsUntilItsClosingMinute() {
         val close = panamaMidnight(first) + 18 * 60 * 60_000L
         for (time in listOf(panamaMidnight(first - 2), close - 1, close, panamaMidnight(first + 1))) {

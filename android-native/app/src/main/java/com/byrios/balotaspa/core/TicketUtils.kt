@@ -62,7 +62,13 @@ fun requireOpenSaleDraws(drawIds: List<String>, draws: List<Draw>, nowMinutes: I
     if (drawIds.isEmpty()) throw StoreException(CLOSED_DRAW_SALE_MESSAGE)
     drawIds.forEach { id ->
         val draw = draws.firstOrNull { it.id == id }
-        if (draw == null || !draw.isActive || !isRegularDraw(draw) || getDrawStatus(draw, nowMinutes) != DrawStatus.OPEN) {
+        if (draw == null || !draw.isActive || !isRegularDraw(draw) ||
+            draw.saleTransferFromDay != null || draw.saleTransferToDay != null ||
+            getDrawStatus(draw, nowMinutes) != DrawStatus.OPEN
+        ) {
+            if (draw?.saleTransferFromDay != null || draw?.saleTransferToDay != null) {
+                throw StoreException("Las ventas están pausadas mientras se trasladan las fechas del sorteo.")
+            }
             throw StoreException(CLOSED_DRAW_SALE_MESSAGE)
         }
     }

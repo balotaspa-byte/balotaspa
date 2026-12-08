@@ -96,6 +96,8 @@ service cloud.firestore {
       let nowMinutes = (request.time.hours() * 60 + request.time.minutes() + 1140) % 1440;
       let close = draw.get('closeTimeSort', null);
       return draw.isActive == true && draw.get('drawType', 'normal') != 'special'
+        && draw.get('saleTransferFromDay', null) == null
+        && draw.get('saleTransferToDay', null) == null
         && ('scheduleDays' in draw ? scheduledSale(draw, data, allowLegacy)
           : (!('drawDay' in data) && sameBusinessDay(data.timestamp)
             && (draw.get('results', null) == null || draw.results.size() == 0 || staleResults(draw))
@@ -144,6 +146,29 @@ service cloud.firestore {
         && data.get('sellerName', null) == old.get('sellerName', null)
         && data.commissionRateApplied == old.get('commissionRateApplied', null)
         && data.get('sequenceNumber', null) == old.get('sequenceNumber', null);
+    }
+
+    // The Admin may change only the business date of tickets inside an explicitly marked transfer window.
+    function transferSale(data, old, ticketId) {
+      let drawId = old.get('drawId', '');
+      let draw = get(/databases/$(database)/documents/draws/$(drawId)).data;
+      let fromDay = draw.get('saleTransferFromDay', null);
+      let toDay = draw.get('saleTransferToDay', null);
+      let startAt = draw.get('saleTransferStartAt', null);
+      let endAt = draw.get('saleTransferEndAt', null);
+      return isActiveAdmin()
+        && old.get('id', null) == ticketId && data.get('id', null) == ticketId
+        && data.diff(old).affectedKeys().hasOnly(['drawDay'])
+        && drawId is string && drawId.size() > 0
+        && fromDay is int && toDay is int && toDay > fromDay
+        && startAt is int && endAt is int && startAt < endAt
+        && fromDay in draw.get('scheduleDays', [])
+        && old.get('drawIds', [drawId]) is list
+        && drawId in old.get('drawIds', [drawId])
+        && data.get('drawDay', null) == toDay
+        && (old.get('drawDay', null) == fromDay || !('drawDay' in old))
+        && old.get('timestamp', 0) is int
+        && old.timestamp >= startAt && old.timestamp < endAt;
     }
 
     // Solo Admin, con el sorteo abierto o cerrado: guarda premios al registrar resultados y comisiones.
@@ -215,7 +240,8 @@ service cloud.firestore {
       allow read: if isActiveAdmin() || owns(resource.data);
       // Al cerrar el sorteo nadie (ni Admin) registra, modifica ni elimina ventas.
       allow create: if newSale(request.resource.data, ticketId);
-      allow update: if editedSale(request.resource.data, resource.data, ticketId)
+      allow update: if transferSale(request.resource.data, resource.data, ticketId)
+        || editedSale(request.resource.data, resource.data, ticketId)
         || adminTicketMaintenance(request.resource.data, resource.data);
       allow delete: if (isActiveAdmin() || owns(resource.data))
         && resource.data.drawIds.size() == 1 && openDraw(resource.data, true);

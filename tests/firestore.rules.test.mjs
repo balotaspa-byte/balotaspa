@@ -240,6 +240,41 @@ test('scheduled advance sales accumulate across days and only the active occurre
   await assertSucceeds(deleteDoc(doc(seller, 'tickets/advance')));
 });
 
+test('only the Admin can transfer a ticket date inside a marked draw transfer window', async () => {
+  const dayMs = 86400000;
+  const today = Math.floor((now - 18000000) / dayMs);
+  const midnight = day => day * dayMs + 18000000;
+  const fromDay = today;
+  const toDay = today + 1;
+  const startAt = midnight(today - 2);
+  const endAt = midnight(today + 1);
+  await seed({
+    'draws/draw': {
+      isActive: true, drawType: 'normal', scheduleDays: [fromDay, toDay],
+      scheduleStart: startAt, closeTimeSort: 1439,
+      saleTransferFromDay: fromDay, saleTransferToDay: toDay,
+      saleTransferStartAt: startAt, saleTransferEndAt: endAt,
+    },
+    'tickets/transfer': { ...ticket('transfer'), drawDay: fromDay },
+    'tickets/seller-transfer': { ...ticket('seller-transfer'), drawDay: fromDay },
+    'tickets/outside-window': { ...ticket('outside-window'), timestamp: startAt - 1, drawDay: fromDay },
+  });
+  const admin = dbFor('admin');
+  await assertSucceeds(updateDoc(doc(admin, 'tickets/transfer'), { drawDay: toDay }));
+  await assertFails(updateDoc(doc(dbFor('seller-a'), 'tickets/seller-transfer'), { drawDay: toDay }));
+  await assertFails(updateDoc(doc(admin, 'tickets/outside-window'), { drawDay: toDay }));
+  await assertFails(updateDoc(doc(admin, 'tickets/seller-transfer'), { drawDay: toDay, total: 99 }));
+  await assertFails(setDoc(doc(dbFor('seller-a'), 'tickets/new-during-transfer'), {
+    ...ticket('new-during-transfer'), drawDay: fromDay,
+  }));
+
+  await updateDoc(doc(admin, 'draws/draw'), {
+    saleTransferFromDay: deleteField(), saleTransferToDay: deleteField(),
+    saleTransferStartAt: deleteField(), saleTransferEndAt: deleteField(),
+  });
+  await assertFails(updateDoc(doc(admin, 'tickets/seller-transfer'), { drawDay: toDay }));
+});
+
 test('on the draw date results or the closing minute freeze sales; an exhausted calendar stays closed', async () => {
   const today = Math.floor((now - 18000000) / 86400000);
   const draw = { isActive: true, scheduleDays: [today], scheduleStart: now - 4 * 86400000 };
