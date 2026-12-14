@@ -86,30 +86,34 @@ import com.composables.icons.lucide.R as LR
 @Composable
 fun SettlementPage() {
     val store = LocalStore.current
-    val currentUser = store.currentUser
+    val currentUser = store.currentUser ?: return
     val users = store.users
     val tickets = store.tickets
     val draws = store.draws
     val settings = store.settings
-    val isCEO = currentUser?.role == UserRole.CEO
+    val isCEO = currentUser.role == UserRole.CEO
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
-    var scope by rememberSaveable { mutableStateOf("local") }
+    var scope by rememberSaveable(currentUser.id, isCEO) { mutableStateOf("local") }
     var isExporting by remember { mutableStateOf(false) }
     var isSharingImage by remember { mutableStateOf(false) }
     val captureController = rememberCaptureController()
 
-    val otherUsers = remember(users, currentUser?.id) {
-        users.filter { it.id != currentUser?.id }.sortedWith { a, b -> reportDefaultCollator.compare(a.name, b.name) }
+    val otherUsers = remember(users, currentUser.id) {
+        users.filter { it.id != currentUser.id }.sortedWith { a, b -> reportDefaultCollator.compare(a.name, b.name) }
     }
-    val scopeUserId = if (scope == "local") currentUser?.id else scope
     val scopeLabel = when (scope) {
         "global" -> "Global"
-        "local" -> currentUser?.name?.takeIf { it.isNotEmpty() } ?: "Administrador"
+        "local" -> currentUser.name.ifEmpty { currentUser.username }
         else -> users.firstOrNull { it.id == scope }?.name?.takeIf { it.isNotEmpty() } ?: "Usuario"
     }
-    val stats = remember(tickets, users, draws, settings, scope, scopeUserId, isCEO) {
-        settlementComputeStats(tickets, users, draws, settings, scope, scopeUserId, isCEO)
+    if (!store.ticketsLoaded || (isCEO && scope != "local" && users.isEmpty())) {
+        Text("Faltan datos de ventas o vendedores para calcular la liquidación. Verifica la conexión.",
+            modifier = Modifier.padding(16.dp), style = webText(TwSize.sm, FontWeight.Bold, Tw.slate300))
+        return
+    }
+    val stats = remember(tickets, users, draws, settings, scope, currentUser) {
+        settlementComputeStats(tickets, users, draws, settings, scope, currentUser)
     }
     val isLiquidationPositive = stats.netProfit >= 0
     val businessDate = store.activeDrawDay?.let { LocalDate.ofEpochDay(it).toString() } ?: getBusinessDate()
@@ -186,7 +190,7 @@ fun SettlementPage() {
                 operatorName = scopeLabel,
                 date = businessDate,
                 draws = stats.draws,
-                grossSales = stats.sales,
+                coveredSales = stats.sales,
                 prizes = stats.prizes,
                 commission = stats.commission,
                 netProfit = stats.netProfit,
@@ -241,6 +245,10 @@ fun SettlementPage() {
                     }
                 }
                 Box(Modifier.fillMaxWidth().height(1.dp).background(Color.White.copy(alpha = 0.10f)))
+                if (!isCEO) {
+                    Text("Consulta tus ventas totales y excedentes en Reportes.",
+                        modifier = Modifier.padding(top = 8.dp), style = webText(TwSize.xs, FontWeight.Bold, Tw.slate400))
+                }
             }
 
             // Totals
@@ -249,7 +257,7 @@ fun SettlementPage() {
                     Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
                         LIcon(LR.drawable.lucide_ic_receipt, size = 14.dp, tint = Brand.primary)
                         Spacer(Modifier.width(8.dp))
-                        Text("Ventas brutas", style = webText(TwSize.xs, FontWeight.Bold, Tw.slate300))
+                        Text("Ventas cubiertas", style = webText(TwSize.xs, FontWeight.Bold, Tw.slate300))
                     }
                     Text("$${formatCurrency(stats.sales)}", style = webText(TwSize.sm, FontWeight.Black, Color.White))
                 }
@@ -327,7 +335,7 @@ fun SettlementPage() {
                     }
                 } else {
                     Text(
-                        "No hay ventas por sorteo para esta fecha.",
+                        "No hay ventas cubiertas para esta fecha.",
                         style = webText(TwSize.xs, FontWeight.Bold, Tw.slate500),
                         textAlign = TextAlign.Center,
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 16.dp),

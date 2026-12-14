@@ -42,8 +42,8 @@ import com.byrios.balotaspa.ui.Tw
 import com.byrios.balotaspa.ui.TwSize
 import com.byrios.balotaspa.ui.WebPullToRefresh
 import com.byrios.balotaspa.ui.WebSelect
-import com.byrios.balotaspa.ui.WebToggle
 import com.byrios.balotaspa.ui.pages.reports.reportPieces
+import com.byrios.balotaspa.ui.pages.stats.STATS_SCOPE_GLOBAL
 import com.byrios.balotaspa.ui.pages.stats.STATS_SCOPE_MINE
 import com.byrios.balotaspa.ui.pages.stats.StatsDrawCard
 import com.byrios.balotaspa.ui.pages.stats.resolveStatsScope
@@ -53,8 +53,8 @@ import com.byrios.balotaspa.ui.webText
 import com.composables.icons.lucide.R as LR
 
 /**
- * Port of StatsDashboard.tsx (Reportes). El Admin elige de quién son las ventas (todos, las suyas o un usuario) y,
- * con el interruptor, ve cada número sin lo que pasa del umbral de excedente.
+ * Port of StatsDashboard.tsx (Reportes), solo chances. El Admin elige de quién son las ventas (todos, las suyas o un
+ * usuario) y abre en el global; cada tarjeta filtra entre total, sin excedentes y excedentes.
  */
 @Composable
 fun StatsPage() {
@@ -64,8 +64,7 @@ fun StatsPage() {
     val users = store.users
     val currentUser = store.currentUser ?: return
     val isCEO = currentUser.role == UserRole.CEO
-    var scopeId by rememberSaveable { mutableStateOf(STATS_SCOPE_MINE) }
-    var withoutExcess by rememberSaveable { mutableStateOf(false) }
+    var scopeId by rememberSaveable { mutableStateOf(if (isCEO) STATS_SCOPE_GLOBAL else STATS_SCOPE_MINE) }
     val clockTick = rememberMinuteTick()
 
     val reportScope = remember(scopeId, currentUser, users) { resolveStatsScope(scopeId, currentUser, users) }
@@ -91,8 +90,6 @@ fun StatsPage() {
                         scopeOptions = scopeOptions,
                         onScopeChange = { scopeId = it },
                         ownThreshold = currentUser.excessThreshold,
-                        withoutExcess = withoutExcess,
-                        onWithoutExcessChange = { withoutExcess = it },
                     )
                 }
                 if (drawStats.isNotEmpty()) {
@@ -102,7 +99,6 @@ fun StatsPage() {
                                 draw = item.draw,
                                 tickets = item.tickets,
                                 reportScope = reportScope,
-                                withoutExcess = withoutExcess,
                                 nowMinutes = nowMinutes,
                             )
                         }
@@ -138,8 +134,6 @@ private fun StatsScopeControls(
     scopeOptions: List<SelectOption>,
     onScopeChange: (String) -> Unit,
     ownThreshold: Double?,
-    withoutExcess: Boolean,
-    onWithoutExcessChange: (Boolean) -> Unit,
 ) {
     Row(
         Modifier.fillMaxWidth().padding(bottom = 8.dp),
@@ -162,11 +156,6 @@ private fun StatsScopeControls(
                 style = webText(TwSize.x10, FontWeight.Bold, Tw.slate400),
                 modifier = Modifier.weight(1f),
             )
-        }
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Text("SIN EXCEDENTES", style = webText(TwSize.x9, FontWeight.Black, Tw.slate400, Tracking.widest))
-            Spacer(Modifier.height(4.dp))
-            WebToggle(checked = withoutExcess, onCheckedChange = onWithoutExcessChange, onColor = Tw.emerald500)
         }
     }
 }

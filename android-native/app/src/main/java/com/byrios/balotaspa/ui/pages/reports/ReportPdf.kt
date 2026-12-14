@@ -10,9 +10,6 @@ import com.byrios.balotaspa.core.formatCurrency
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.text.Normalizer
-import kotlin.math.ceil
-import kotlin.math.max
-import kotlin.math.min
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -28,7 +25,6 @@ internal data class BestSellingReportData(
     val category: String? = null,
     val isExcess: Boolean = false,
     val chances: List<ReportRow>,
-    val combinations: List<ReportRow>,
     val chancesGrid: Map<String, Double>? = null,
     /** Aclaración junto al filtro: de quién son las ventas y si se quitó el excedente. */
     val scopeNote: String? = null,
@@ -173,7 +169,7 @@ internal suspend fun createSettlementPdf(context: Context, data: SettlementPdfDa
     y -= 28
 
     val summaryRows = listOf(
-        "Ventas brutas" to data.totals.sales,
+        "Ventas cubiertas" to data.totals.sales,
         "Premios" to data.totals.prizes,
         "Comision" to data.totals.commission,
         "Utilidad" to data.totals.utility,
@@ -216,7 +212,7 @@ internal suspend fun createSettlementPdf(context: Context, data: SettlementPdfDa
     drawTableHeader()
 
     if (data.draws.isEmpty()) {
-        page.text("No hay ventas por sorteo para esta fecha.", PDF_MARGIN, y - 12, 9f, pdfRegular, muted)
+        page.text("No hay ventas cubiertas para esta fecha.", PDF_MARGIN, y - 12, 9f, pdfRegular, muted)
     } else {
         data.draws.forEach { draw ->
             if (y - rowHeight < PDF_MARGIN + 22) {
@@ -302,7 +298,6 @@ internal suspend fun createBestSellingPdf(context: Context, data: BestSellingRep
     page.text(totalText, (PDF_PAGE_WIDTH - pdfWidth(totalText, pdfBold, 28f)) / 2, y - 50, 28f, pdfBold, android.graphics.Color.WHITE)
     y -= boxHeight + 26
     drawSection(if (data.isExcess) "Excedentes (piezas)" else "Chances (piezas)", data.chances)
-    drawSection("Combinaciones (monto)", data.combinations)
 
     return reportWriteBytes(context, pdfRender(pages), fileName)
 }
@@ -322,15 +317,11 @@ internal suspend fun createBestSellingImage(data: BestSellingReportData): Bitmap
     val scale = 2f
     val width = 1800f
     val margin = 64f
-    val comboColumns = 6
-    val comboRowHeight = 58f
     val sales = data.chancesGrid ?: emptyMap()
     val hasChanceGrid = sales.values.any { it > 0 }
-    val gridHeight = if (hasChanceGrid) 10 * 78f + 9 * 8f else 0f
-    val comboRows = ceil(data.combinations.size / comboColumns.toDouble()).toInt()
     // La nota baja el resto del contenido para no tapar el recuadro del total.
     val noteShift = if (data.scopeNote.isNullOrEmpty()) 0f else 26f
-    val height = max(if (hasChanceGrid) 1220f else 500f, 330 + gridHeight + 90 + comboRows * comboRowHeight + 70) + noteShift
+    val height = (if (hasChanceGrid) 1340f else 500f) + noteShift
     val bitmap = Bitmap.createBitmap((width * scale).toInt(), (height * scale).toInt(), Bitmap.Config.ARGB_8888)
     val canvas = Canvas(bitmap)
     canvas.scale(scale, scale)
@@ -351,7 +342,6 @@ internal suspend fun createBestSellingImage(data: BestSellingReportData): Bitmap
 
     val gridX = margin
     val gridWidth = width - margin * 2
-    var combosY = 300f + noteShift
     if (hasChanceGrid) {
         val contentY = 290f + noteShift
         canvas.drawText(
@@ -392,54 +382,6 @@ internal suspend fun createBestSellingImage(data: BestSellingReportData): Bitmap
                     canvas.drawText("${reportPieces(amount)} PCS", x + cellWidth / 2, y + 64, imgPaint(true, 26f, color, Paint.Align.CENTER))
                 }
             }
-        }
-        combosY = contentY + 26 + gridHeight
-    }
-
-    val comboGap = 54f
-    val comboWidth = 220f
-    val comboRowWidth = comboColumns * comboWidth + (comboColumns - 1) * comboGap
-    val comboStartX = gridX + (gridWidth - comboRowWidth) / 2
-    val comboStartY = combosY + 34
-    val showCombinations = data.category != "Chances" && data.category != "Excedentes"
-    if (data.combinations.isNotEmpty() || showCombinations) {
-        canvas.drawText("COMBINACIONES VENDIDAS", gridX, combosY + 18, imgPaint(true, 24f, "#0f172a", Paint.Align.LEFT))
-    }
-    if (data.combinations.isEmpty()) {
-        if (showCombinations) {
-            canvas.drawText("Sin combinaciones vendidas.", comboStartX, comboStartY + 24, imgPaint(false, 22f, "#94a3b8", Paint.Align.LEFT))
-        }
-    } else {
-        val boxFill = Paint()
-        val boxStroke = Paint().apply {
-            color = imgColor("#cbd5e1")
-            style = Paint.Style.STROKE
-            strokeWidth = 1f
-        }
-        data.combinations.forEachIndexed { index, item ->
-            val column = index % comboColumns
-            val comboRow = index / comboColumns
-            val x = comboStartX + column * (comboWidth + comboGap)
-            val y = comboStartY + comboRow * comboRowHeight
-            boxFill.color = imgColor(if (index % 2 == 0) "#ffffff" else "#eef2f7")
-            canvas.drawRect(x, y, x + comboWidth, y + 46, boxFill)
-            canvas.drawRect(x, y, x + comboWidth, y + 46, boxStroke)
-            val labelPaint = imgPaint(true, 19f, "#0f172a", Paint.Align.LEFT)
-            val labelWidth = labelPaint.measureText(item.label)
-            val maxLabel = comboWidth * 0.53f
-            if (labelWidth > maxLabel) {
-                // canvas fillText(maxWidth) condenses the text horizontally.
-                canvas.save()
-                canvas.scale(maxLabel / labelWidth, 1f, x + 12, y + 30)
-                canvas.drawText(item.label, x + 12, y + 30, labelPaint)
-                canvas.restore()
-            } else {
-                canvas.drawText(item.label, x + 12, y + 30, labelPaint)
-            }
-            canvas.drawText(
-                item.detail, x + 12 + min(labelWidth, maxLabel) + 12, y + 30,
-                imgPaint(true, 20f, if (index < 3) "#ff1f1f" else "#15803d", Paint.Align.LEFT),
-            )
         }
     }
 

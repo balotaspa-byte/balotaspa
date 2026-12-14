@@ -39,6 +39,12 @@ fun effectiveExcessThreshold(ownerThreshold: Double?, drawThreshold: Double?): D
 fun piecesWithoutExcess(pieces: Double, threshold: Double?): Double =
     if (threshold == null || !threshold.isFinite() || threshold < 0 || pieces <= threshold) pieces else threshold
 
+internal val Entry.chanceCoverageNumber: String get() = if (number.length == 4) number.takeLast(2) else number
+
+/** Misma proporción para el importe, premio y comisión de cada jugada del vendedor y número. */
+internal fun coveredChanceShare(totalPieces: Double, threshold: Double?): Double =
+    if (totalPieces > 0) piecesWithoutExcess(totalPieces, threshold) / totalPieces else 1.0
+
 /** [salesByNumber] sin excedente; los números que quedan en cero desaparecen. */
 fun salesWithoutExcess(salesByNumber: Map<String, Double>, threshold: Double?): Map<String, Double> {
     val result = LinkedHashMap<String, Double>()

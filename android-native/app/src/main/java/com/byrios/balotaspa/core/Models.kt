@@ -77,7 +77,7 @@ data class Draw(
     val drawTimeSort: Int? = null,
     val closeTime: String = "",
     val closeTimeSort: Int? = null,
-    /** Keys "local" / "global" -> (number -> pieces). */
+    /** Cuts per report -> (number -> pieces): "local" = pieces sold, "globalExcess" = excess pieces (legacy "global" is ignored). */
     val excessBaseline: Map<String, Map<String, Double>>? = null,
     val excessThreshold: Double? = null,
     val digitsMode: Int = 2,

@@ -1321,7 +1321,7 @@ class AppStore(context: Context) {
         return sellerSaleLimits(settings.saleLimits, profile?.saleLimits)
     }
 
-    private val ticketsLoaded: Boolean get() = currentUser != null && ticketsLoadedFor == currentUser?.id
+    val ticketsLoaded: Boolean get() = currentUser != null && ticketsLoadedFor == currentUser?.id
 
     /** Uso general sin [excluded]: el Admin suma sus tickets en vivo; el vendedor usa la caché del contador. */
     private fun sharedSaleUsage(drawId: String, businessDate: String, excluded: Ticket?): SaleUsage {

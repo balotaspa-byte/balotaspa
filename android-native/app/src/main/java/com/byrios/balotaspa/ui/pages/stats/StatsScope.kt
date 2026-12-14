@@ -12,7 +12,13 @@ internal const val STATS_SCOPE_GLOBAL = "global"
 internal const val STATS_SCOPE_MINE = "local"
 private const val STATS_SCOPE_USER_PREFIX = "user:"
 
-/** Qué ventas muestra un reporte y con qué umbral de excedente se miden. */
+/**
+ * Clave del corte del reporte global en `Draw.excessBaseline`. Guarda el excedente de cada número al momento del
+ * corte, no las ventas: la antigua clave «global» guardaba ventas de todos y ya no se usa.
+ */
+internal const val STATS_GLOBAL_BASELINE_KEY = "globalExcess"
+
+/** Qué ventas muestra un reporte y con qué umbral de excedente se mide a cada vendedor. */
 internal data class StatsScope(
     val id: String,
     /** Dueño de las ventas; null cuando el reporte es global. */
@@ -25,15 +31,40 @@ internal data class StatsScope(
     val baselineKey: String? = null,
     /** Umbral propio del dueño de las ventas; null = se usa el del sorteo. */
     val ownerThreshold: Double? = null,
+    /** Umbral propio de cada usuario; el reporte global mide a cada vendedor con el suyo. */
+    val userThresholds: Map<String, Double?> = emptyMap(),
 ) {
     val isGlobal: Boolean get() = id == STATS_SCOPE_GLOBAL
 
     fun includes(ticket: Ticket): Boolean = isGlobal || ticket.userId == userId
 
-    fun thresholdFor(draw: Draw): Double? = effectiveExcessThreshold(ownerThreshold, draw.excessThreshold)
+    /**
+     * Umbral con el que se miden las ventas de [ticketUserId]: el propio del vendedor y, si no tiene, el del sorteo.
+     * Solo el reporte global distingue vendedores; los demás reportes son de un único dueño.
+     */
+    fun thresholdFor(draw: Draw, ticketUserId: String? = userId): Double? {
+        val own = if (isGlobal) ticketUserId?.let { userThresholds[it] } else ownerThreshold
+        return effectiveExcessThreshold(own, draw.excessThreshold)
+    }
 
-    fun excessByNumber(draw: Draw, salesByNumber: Map<String, Double>): Map<String, Double> =
-        calculateExcess(salesByNumber, thresholdFor(draw), baselineKey?.let { draw.excessBaseline?.get(it) })
+    /** True si algún vendedor del reporte tiene umbral, propio o del sorteo. */
+    fun hasThreshold(draw: Draw): Boolean =
+        thresholdFor(draw, null) != null ||
+            (isGlobal && userThresholds.values.any { effectiveExcessThreshold(it, null) != null })
+
+    /** Excedente que falta por reportar: el calculado menos lo que ya cubre el último corte del Admin. */
+    fun reportedExcess(draw: Draw, report: StatsReport): Map<String, Double> {
+        val cut = baselineKey?.let { draw.excessBaseline?.get(it) } ?: return report.excess
+        return if (isGlobal) {
+            calculateExcess(report.excess, 0.0, cut)
+        } else {
+            calculateExcess(report.total.salesByNumber, thresholdFor(draw), cut)
+        }
+    }
+
+    /** Lo que guarda «Registrar corte»: en el reporte global el excedente de cada número; en los demás, las ventas. */
+    fun baselineCounts(report: StatsReport): Map<String, Double> =
+        if (isGlobal) report.excess else report.total.salesByNumber
 }
 
 /**
@@ -58,7 +89,15 @@ internal fun resolveStatsScope(scopeId: String, currentUser: AppUser?, users: Li
         null
     }
     if (seller == null) {
-        return StatsScope(STATS_SCOPE_GLOBAL, userId = null, headingLabel = "globales", baselineKey = "global")
+        // El propio Admin también vende: se incluye aunque no aparezca en la lista de usuarios.
+        val thresholds = (listOfNotNull(currentUser) + users).distinctBy { it.id }.associate { it.id to it.excessThreshold }
+        return StatsScope(
+            STATS_SCOPE_GLOBAL,
+            userId = null,
+            headingLabel = "globales",
+            baselineKey = STATS_GLOBAL_BASELINE_KEY,
+            userThresholds = thresholds,
+        )
     }
     val name = seller.name.ifBlank { seller.username }
     return StatsScope(

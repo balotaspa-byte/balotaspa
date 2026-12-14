@@ -31,16 +31,28 @@ There are two native profiles: Admin (stored as `CEO`) and Vendedor (stored as
 they can sell and edit/delete their own single-draw tickets while that occurrence is open.
 They can update only their own name and PIN, not their role or commission.
 Draws, results and operational prices are readable for selling and calculating
-their prizes, but only Admin can change them. Native Reportes offers Global,
-Chances and Excedentes. An individual report shows active draws with zero sales
+their prizes, but only Admin can change them. Native Reportes covers chances
+only. Each draw card filters between Total, Sin excedentes and Excedentes: Admin
+opens on Sin excedentes and sellers on Total. Admin starts in the global report,
+which adds each seller's pieces per number only up to that seller's own
+threshold (or the draw default when the seller has none), so the figures show
+what the house covers; what a seller sold above their threshold is the excess.
+An individual report shows active draws with zero sales
 even before that user's first ticket; the global report lists only draws with sales.
-Expand a draw and select Excedentes to see or share
-excess by text, image or PDF. Sellers only
+Expand a draw to see or share the selected view as image or PDF (and excess
+also as text). Sellers only
 count their own sales. Their individual threshold takes precedence over the
-draw default; without either, the tab stays visible but there is no excess.
+draw default; without either, nothing is capped and there is no excess.
 The default is read with the draw, without any extra seller queries. The first
 Admin session on 0.3.1 migrates existing defaults; sales baselines remain in
-the Admin-only `drawAdminSettings` collection.
+the Admin-only `drawAdminSettings` collection. The global cut stores each
+number's excess under `globalExcess`; the older `global` cut is ignored.
+Native Liquidaciones (screen, PNG and PDF) excludes excess chance sales and
+prizes for every scope. The ticket's commission rate applies only to its
+covered sales. Coverage is proportional per seller, draw and number, regardless
+of reporting cuts. The global settlement adds the individual settlements in
+cents. Sellers can still check their full sales and excess separately in
+Reportes. Tickets, customer winnings and history are not rewritten.
 The account profile is verified with the server at login, and role/account
 changes clear previously loaded data.
 
