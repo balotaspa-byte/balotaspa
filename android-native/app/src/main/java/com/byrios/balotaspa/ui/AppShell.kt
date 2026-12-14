@@ -73,9 +73,9 @@ import com.byrios.balotaspa.core.AppStore
 import com.byrios.balotaspa.core.Page
 import com.byrios.balotaspa.core.UserRole
 import com.byrios.balotaspa.core.formatCurrency
+import com.byrios.balotaspa.core.principalTotals
 import com.byrios.balotaspa.print.PrinterManager
 import com.byrios.balotaspa.update.AppUpdater
-import com.byrios.balotaspa.ui.pages.ArchivePage
 import com.byrios.balotaspa.ui.pages.DashboardPage
 import com.byrios.balotaspa.ui.pages.HistoryPage
 import com.byrios.balotaspa.ui.pages.ResultsPage
@@ -99,7 +99,9 @@ fun BalotasApp(store: AppStore, printer: PrinterManager, updater: AppUpdater) {
                 store.authLoading -> LoadingScreen()
                 store.pendingPasswordEmail != null -> key(store.pendingPasswordEmail) { TemporaryPasswordScreen(store) }
                 store.currentUser == null -> LoginScreen(store)
-                else -> key(store.currentUser?.id, store.currentUser?.role) { MainShell(store) }
+                else -> key(store.currentUser?.id, store.currentUser?.role) {
+                    CompositionLocalProvider(LocalBacking provides rememberLiveBacking(store)) { MainShell(store) }
+                }
             }
             AnimatedVisibility(store.currentUser != null && store.showWelcome, enter = fadeIn(), exit = fadeOut()) {
                 WelcomeOverlay(store.currentUser?.name.orEmpty(), store::dismissWelcome)
@@ -413,9 +415,8 @@ private fun MainShell(store: AppStore) {
                         Page.RESULTS -> ResultsPage()
                         Page.SETTINGS -> SettingsPage()
                         Page.WINNERS -> WinnersPage()
-                        Page.SETTLEMENT -> SettlementPage()
+                        Page.SETTLEMENT, Page.ARCHIVES -> SettlementPage()
                         Page.DASHBOARD -> DashboardPage()
-                        Page.ARCHIVES -> ArchivePage()
                     }
                 }
             }
@@ -427,12 +428,8 @@ private fun MainShell(store: AppStore) {
 
 @Composable
 private fun GlobalHeader(store: AppStore, onMenu: () -> Unit) {
-    val userId = store.currentUser?.id
-    val own = store.tickets.filter { it.userId == userId }
-    val sales = own.sumOf { it.total }
-    val commission = Math.round(own.sumOf { it.commission } * 100) / 100.0
-    val prizes = own.sumOf { it.totalPrize ?: 0.0 }
-    val utility = Math.round((sales - commission - prizes) * 100) / 100.0
+    val backing = LocalBacking.current
+    val totals = remember(backing) { backing?.principalTotals() }
     Row(
         Modifier
             .fillMaxWidth()
@@ -457,13 +454,13 @@ private fun GlobalHeader(store: AppStore, onMenu: () -> Unit) {
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                HeaderMetric("Ventas", sales, Color.White)
+                HeaderMetric("Ventas", totals?.sales, Color.White)
                 HeaderSeparator()
-                HeaderMetric("Comisión", commission, Tw.orange400)
+                HeaderMetric("Comisión", totals?.commission, Tw.orange400)
                 HeaderSeparator()
-                HeaderMetric("Premios", prizes, Tw.red500)
+                HeaderMetric("Premios", totals?.prizes, Tw.red500)
                 HeaderSeparator()
-                HeaderMetric("Utilidad", utility, if (utility < 0) Tw.red500 else Brand.profit)
+                HeaderMetric("Utilidad", totals?.utility, if ((totals?.utility ?: 0.0) < 0) Tw.red500 else Brand.profit)
             }
         }
     }
@@ -471,11 +468,11 @@ private fun GlobalHeader(store: AppStore, onMenu: () -> Unit) {
 }
 
 @Composable
-private fun HeaderMetric(label: String, value: Double, color: Color) {
+private fun HeaderMetric(label: String, value: Double?, color: Color) {
     Column(Modifier.padding(horizontal = 4.dp), horizontalAlignment = Alignment.CenterHorizontally) {
         Text(label.uppercase(), style = webText(TwSize.xxs, FontWeight.Bold, Color.White, Tracking.widest).copy(lineHeight = 10.sp))
         Spacer(Modifier.height(2.dp))
-        Text("$${formatCurrency(value)}", style = webText(14.sp, FontWeight.Black, color, Tracking.tight).copy(lineHeight = 14.sp), maxLines = 1)
+        Text(value?.let { "$${formatCurrency(it)}" } ?: "—", style = webText(14.sp, FontWeight.Black, color, Tracking.tight).copy(lineHeight = 14.sp), maxLines = 1)
     }
 }
 
@@ -525,7 +522,6 @@ private fun Sidebar(store: AppStore, open: Boolean, onClose: () -> Unit) {
     val items = buildList {
         if (store.currentUser?.role == UserRole.CEO) add(NavItem(Page.DASHBOARD, "Panel del negocio", LR.drawable.lucide_ic_layout_dashboard))
         add(NavItem(Page.WINNERS, "Ganadores", LR.drawable.lucide_ic_trophy))
-        add(NavItem(Page.ARCHIVES, "Archivos", LR.drawable.lucide_ic_archive))
         add(NavItem(Page.SETTLEMENT, "Liquidación", LR.drawable.lucide_ic_wallet))
         add(NavItem(Page.SETTINGS, if (store.currentUser?.role == UserRole.CEO) "Configuración" else "Mi cuenta", LR.drawable.lucide_ic_user_cog))
     }

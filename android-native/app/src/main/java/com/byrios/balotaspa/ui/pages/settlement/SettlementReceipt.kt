@@ -23,20 +23,10 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.byrios.balotaspa.core.AppSettings
-import com.byrios.balotaspa.core.AppUser
-import com.byrios.balotaspa.core.Draw
-import com.byrios.balotaspa.core.GameType
-import com.byrios.balotaspa.core.Ticket
-import com.byrios.balotaspa.core.UserRole
-import com.byrios.balotaspa.core.calculateEntryPrize
-import com.byrios.balotaspa.core.calculateTicketSalesForDraw
-import com.byrios.balotaspa.core.chanceCoverageNumber
-import com.byrios.balotaspa.core.coveredChanceShare
-import com.byrios.balotaspa.core.effectiveExcessThreshold
+import com.byrios.balotaspa.core.BackedTicket
 import com.byrios.balotaspa.core.formatAMPM
 import com.byrios.balotaspa.core.formatCurrency
-import com.byrios.balotaspa.core.getNormalizedDrawGroup
+import com.byrios.balotaspa.core.principalTotals
 import com.byrios.balotaspa.core.toFixed2
 import com.byrios.balotaspa.ui.Tracking
 import com.byrios.balotaspa.ui.Tw
@@ -55,108 +45,28 @@ internal data class SettlementStats(
     val draws: List<SettlementDrawSummary>,
 )
 
-private data class SellerAmounts(val sales: Double, val prizes: Double, val commission: Double)
-
-private fun coveredSellerAmounts(
-    tickets: List<Ticket>,
-    draw: Draw,
-    settings: AppSettings,
-    threshold: Double?,
-    rateFor: (Ticket) -> Double,
-): SellerAmounts {
-    val groups = tickets.map { it to getNormalizedDrawGroup(it, draw.id) }
-    val pieces = mutableMapOf<String, Double>()
-    if (threshold != null) {
-        for ((_, group) in groups) {
-            for (entry in group?.entries.orEmpty()) {
-                if (entry.type != GameType.CHANCE) continue
-                val number = entry.chanceCoverageNumber
-                pieces[number] = pieces.getOrDefault(number, 0.0) + entry.pieces
-            }
-        }
-    }
-    val shares = pieces.mapValues { (_, total) -> coveredChanceShare(total, threshold) }
-    var sales = 0.0
-    var prizes = 0.0
-    var commission = 0.0
-    for ((ticket, group) in groups) {
-        var reduced = false
-        var coveredAmount = 0.0
-        for (entry in group?.entries.orEmpty()) {
-            val share = if (entry.type == GameType.CHANCE) shares[entry.chanceCoverageNumber] ?: 1.0 else 1.0
-            if (share < 1.0) reduced = true
-            coveredAmount += entry.amount * share
-            prizes += calculateEntryPrize(entry, draw, settings).prize * share
-        }
-        // Sin recorte se conserva el subtotal guardado, incluso en tickets antiguos sin detalle.
-        val ticketSales = if (reduced) coveredAmount else group?.subtotal ?: calculateTicketSalesForDraw(ticket, draw.id)
-        sales += ticketSales
-        commission += ticketSales * rateFor(ticket)
-    }
-    return SellerAmounts(sales, prizes, commission)
-}
-
-internal fun settlementComputeStats(
-    tickets: List<Ticket>,
-    users: List<AppUser>,
-    draws: List<Draw>,
-    settings: AppSettings,
-    scope: String,
-    currentUser: AppUser,
-): SettlementStats {
-    val scoped = when {
-        currentUser.role != UserRole.CEO || scope == "local" -> tickets.filter { it.userId == currentUser.id }
-        scope == "global" -> tickets
-        else -> tickets.filter { it.userId == scope }
-    }
-    val profiles = users.associateBy { it.id } + (currentUser.id to currentUser)
-    val legacyProfiles = profiles.values.filter { it.sellerId != null }.associateBy { it.sellerId }
-    var rawCommissionTotal = 0.0
-    var rawSalesTotal = 0.0
-    val summary = mutableListOf<SettlementDrawSummary>()
-    draws.forEach { draw ->
-        val bySeller = scoped.filter { draw.id in it.drawIds }.groupBy { it.userId }
-        val amounts = bySeller.map { (id, sellerTickets) ->
-            val profile = profiles[id]
-            val threshold = effectiveExcessThreshold(profile?.excessThreshold, draw.excessThreshold)
-            coveredSellerAmounts(sellerTickets, draw, settings, threshold) { ticket ->
-                ticket.commissionRateApplied ?: profile?.commission
-                    ?: legacyProfiles[ticket.sellerId]?.commission ?: settings.commissionRate
-            }
-        }
-        // El global suma los mismos centavos que figuran en las liquidaciones individuales.
-        val roundedSales = toFixed2(amounts.sumOf { toFixed2(it.sales) })
-        val roundedPrizes = toFixed2(amounts.sumOf { toFixed2(it.prizes) })
-        val roundedCommission = toFixed2(amounts.sumOf { toFixed2(it.commission) })
-        if (roundedSales == 0.0 && roundedPrizes == 0.0 && roundedCommission == 0.0) return@forEach
-        rawCommissionTotal += amounts.sumOf { it.commission }
-        rawSalesTotal += amounts.sumOf { it.sales }
-        summary += SettlementDrawSummary(
+internal fun settlementComputeStats(backing: List<BackedTicket>): SettlementStats {
+    val summary = backing.groupBy { it.draw }.mapNotNull { (draw, rows) ->
+        val totals = rows.principalTotals()
+        if (totals.sales == 0.0 && totals.prizes == 0.0 && totals.commission == 0.0) return@mapNotNull null
+        SettlementDrawSummary(
             drawId = draw.id,
             drawName = draw.name,
             drawTime = if (draw.drawTime.isNotEmpty()) formatAMPM(draw.drawTime) else "",
-            sales = roundedSales,
-            prizes = roundedPrizes,
-            commission = roundedCommission,
-            utility = toFixed2(roundedSales - roundedPrizes - roundedCommission),
+            sales = totals.sales,
+            prizes = totals.prizes,
+            commission = totals.commission,
+            utility = totals.utility,
         )
     }
-    var totalSales = 0.0
-    var totalPrizes = 0.0
-    var totalCommission = 0.0
-    var totalUtility = 0.0
-    summary.forEach {
-        totalSales += it.sales
-        totalPrizes += it.prizes
-        totalCommission += it.commission
-        totalUtility += it.utility
-    }
+    val sales = toFixed2(summary.sumOf { it.sales })
+    val commission = toFixed2(summary.sumOf { it.commission })
     return SettlementStats(
-        sales = toFixed2(totalSales),
-        prizes = toFixed2(totalPrizes),
-        commission = toFixed2(totalCommission),
-        netProfit = toFixed2(totalUtility),
-        commissionRate = if (rawSalesTotal > 0) rawCommissionTotal / rawSalesTotal * 100 else 0.0,
+        sales = sales,
+        prizes = toFixed2(summary.sumOf { it.prizes }),
+        commission = commission,
+        netProfit = toFixed2(summary.sumOf { it.utility }),
+        commissionRate = if (sales > 0) commission / sales * 100 else 0.0,
         draws = summary,
     )
 }

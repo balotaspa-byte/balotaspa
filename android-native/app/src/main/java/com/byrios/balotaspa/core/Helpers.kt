@@ -167,7 +167,9 @@ fun getBusinessDate(timestamp: Long = ServerTime.now()): String = getBusinessDat
 
 /** Epoch ms of 07:00 UTC (02:00 Panama) of the business date of [timestamp]. */
 fun getBusinessDayStart(timestamp: Long = ServerTime.now()): Long =
-    LocalDate.parse(getBusinessDate(timestamp)).atTime(7, 0).toInstant(ZoneOffset.UTC).toEpochMilli()
+    getBusinessDayStart(LocalDate.parse(getBusinessDate(timestamp)))
+
+internal fun getBusinessDayStart(date: LocalDate): Long = date.atTime(7, 0).toInstant(ZoneOffset.UTC).toEpochMilli()
 
 fun toBusinessMinutes(minutes: Int): Int = (minutes - BUSINESS_DAY_START_MINUTES + 1440) % 1440
 

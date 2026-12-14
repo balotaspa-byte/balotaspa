@@ -218,13 +218,13 @@ data class AppUser(
     val pin: String? = null,
     /** Epoch milliseconds. */
     val createdAt: Long? = null,
-    /** Null: usa los límites globales por vendedor. */
+    /** Legacy profile fields: retained for coverage migration and pre-migration dates, not sale validation. */
     val saleLimits: UserSaleLimits? = null,
-    /** Piezas por número a partir de las cuales las ventas de este usuario cuentan como excedente. Null: sin excedente propio. */
     val excessThreshold: Double? = null,
     /** Backend-only fields; never include these in client writes. Epoch seconds, like Firebase auth_time. */
     val passwordChangeRequired: Boolean = false,
     val passwordValidAfter: Long = 0,
+    val backing: UserBacking? = null,
 )
 
 fun Draw.toPublicFirestore(): Map<String, Any?> =
@@ -237,7 +237,7 @@ fun Draw.toPublicFirestore(): Map<String, Any?> =
         saleTransferEndAt = null,
     ).toFirestore()
 
-// Only the threshold editor writes this field; a regular draw edit must not overwrite it.
+// Historical fallback only; regular draw edits must not change this field.
 internal const val REPORT_THRESHOLD_FIELD = "reportExcessThreshold"
 
 // ---------------------------------------------------------------------------
@@ -695,6 +695,7 @@ fun AppUser.toFirestore(): Map<String, Any?> = buildMap<String, Any?> {
     putIfNotNull("createdAt", createdAt?.let { Timestamp(Date(it)) })
     putIfNotNull("saleLimits", saleLimits?.takeUnless { it.isEmpty }?.toFirestore())
     putIfNotNull("excessThreshold", excessThreshold?.let(::firestoreNumber))
+    putIfNotNull(BACKING_FIELD, backing?.toFirestore())
 }
 
 /** Returns null when the role is not supported (the web skips those profiles). */
@@ -715,6 +716,7 @@ fun appUserFromMap(id: String, data: Map<String, Any?>): AppUser? = runCatching<
         excessThreshold = asDouble(data["excessThreshold"])?.takeIf { it > 0 },
         passwordChangeRequired = data["passwordChangeRequired"] == true,
         passwordValidAfter = (data["passwordValidAfter"] as? Number)?.toLong() ?: 0L,
+        backing = backingFromMap(asMap(data[BACKING_FIELD])),
     )
 }.getOrNull()
 

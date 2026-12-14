@@ -29,13 +29,11 @@ import androidx.compose.ui.unit.sp
 import com.byrios.balotaspa.core.Draw
 import com.byrios.balotaspa.core.GameType
 import com.byrios.balotaspa.core.UserRole
-import com.byrios.balotaspa.core.calculateTicketPayoutForDraw
-import com.byrios.balotaspa.core.calculateTicketSalesForDraw
+import com.byrios.balotaspa.core.principalTotals
 import com.byrios.balotaspa.core.canRecordResults
 import com.byrios.balotaspa.core.currentDrawDay
 import com.byrios.balotaspa.core.getDrawPrizeCount
 import com.byrios.balotaspa.core.getDrawPrizeDigits
-import com.byrios.balotaspa.core.getEntriesForDraw
 import com.byrios.balotaspa.core.getNearestOpenDrawId
 import com.byrios.balotaspa.core.hasCompleteDrawResults
 import com.byrios.balotaspa.core.isPendingForResults
@@ -45,6 +43,8 @@ import com.byrios.balotaspa.core.sortDrawsChronologically
 import com.byrios.balotaspa.ui.Brand
 import com.byrios.balotaspa.ui.Dialogs
 import com.byrios.balotaspa.ui.LocalStore
+import com.byrios.balotaspa.ui.LocalBacking
+import com.byrios.balotaspa.ui.BackingPending
 import com.byrios.balotaspa.ui.PinValidationModal
 import com.byrios.balotaspa.ui.Tw
 import com.byrios.balotaspa.ui.WebPullToRefresh
@@ -71,8 +71,7 @@ fun ResultsPage() {
     val scope = rememberCoroutineScope()
     val draws = store.draws
     val tickets = store.tickets
-    val settings = store.settings
-    val users = store.users
+    val backing = LocalBacking.current ?: return BackingPending()
     val isCEO = store.currentUser?.role == UserRole.CEO
 
     var selectedDrawId by remember { mutableStateOf<String?>(null) }
@@ -103,15 +102,8 @@ fun ResultsPage() {
         sortDrawsByActivity(visible, nearestOpenId = getNearestOpenDrawId(draws.filter { it.isActive }))
     }
 
-    val drawFinancials = remember(draws, tickets, settings) {
-        draws.associate { draw ->
-            val drawTickets = tickets.filter { it.drawIds.contains(draw.id) }
-            val totalSales = drawTickets.sumOf { calculateTicketSalesForDraw(it, draw.id) }
-            val totalPrizes = if (hasCompleteDrawResults(draw)) {
-                drawTickets.sumOf { calculateTicketPayoutForDraw(it, draw, settings) }
-            } else 0.0
-            draw.id to (totalSales to totalPrizes)
-        }
+    val drawFinancials = remember(backing) {
+        backing.groupBy { it.draw.id }.mapValues { (_, rows) -> rows.principalTotals() }
     }
 
     val selectedDraw: Draw? = draws.firstOrNull { it.id == selectedDrawId }
@@ -122,31 +114,11 @@ fun ResultsPage() {
     }
     val focusRequesters = remember(selectedDraw, resultCount) { List(resultCount) { FocusRequester() } }
 
-    val stats = remember(selectedDrawId, tickets, draws, users, settings) {
-        val id = selectedDrawId
-        val draw = draws.firstOrNull { it.id == id }
-        if (id == null || draw == null) {
-            ResultsStats()
-        } else {
-            var sales = 0.0
-            var prizes = 0.0
-            var commission = 0.0
-            tickets.filter { it.drawIds.contains(id) }.forEach { ticket ->
-                val ticketSales = calculateTicketSalesForDraw(ticket, id)
-                sales += ticketSales
-                val seller = users.firstOrNull { it.sellerId == ticket.sellerId }
-                val rate = seller?.commission ?: settings.commissionRate
-                commission += ticketSales * rate
-                if (hasCompleteDrawResults(draw)) prizes += calculateTicketPayoutForDraw(ticket, draw, settings)
-            }
-            ResultsStats(sales, prizes, commission, sales - commission - prizes)
-        }
-    }
+    val stats = drawFinancials[selectedDrawId]?.let { ResultsStats(it.sales, it.prizes, it.commission, it.utility) } ?: ResultsStats()
 
-    val totalPieces = remember(selectedDrawId, tickets) {
-        val id = selectedDrawId
-        if (id == null) 0.0 else tickets.filter { it.drawIds.contains(id) }.sumOf { ticket ->
-            getEntriesForDraw(ticket, id).filter { it.type == GameType.CHANCE }.sumOf { it.pieces }
+    val totalPieces = remember(selectedDrawId, backing) {
+        backing.filter { it.draw.id == selectedDrawId }.sumOf { row ->
+            row.plays.sumOf { if (it.entry.type == GameType.CHANCE) it.pieces else 0.0 }
         }
     }
 
@@ -232,7 +204,7 @@ fun ResultsPage() {
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             filteredDraws.forEach { draw ->
                                 val financials = drawFinancials[draw.id]
-                                val prizesExceedSales = financials != null && financials.second > financials.first
+                                val prizesExceedSales = financials != null && financials.prizes > financials.sales
                                 val hasResults = hasCompleteDrawResults(draw)
                                 ResultsDrawCard(
                                     draw = draw,

@@ -77,6 +77,25 @@ test('seller can validate their profile but cannot see or administer other users
   await assertFails(deleteDoc(doc(db, 'users/seller-a')));
 });
 
+test('only Admin can set backing, and selling above it still records the full customer ticket', async () => {
+  const admin = dbFor('admin');
+  const seller = dbFor('seller-a');
+  const backing = { baselineDay: 20000, baseline: 1, baselineByDraw: {}, changes: { '20001': 0 } };
+  await assertSucceeds(runTransaction(admin, async tx => {
+    const refs = ['seller-a', 'seller-b'].map(id => doc(admin, 'users', id));
+    for (const ref of refs) await tx.get(ref);
+    for (const ref of refs) tx.update(ref, { chanceBackingV1: backing });
+  }));
+  const own = doc(seller, 'users/seller-a');
+  assert.deepEqual((await assertSucceeds(getDoc(own))).get('chanceBackingV1'), backing);
+  await assertFails(updateDoc(own, { 'chanceBackingV1.baseline': 10 }));
+  await assertFails(getDoc(doc(seller, 'users/seller-b')));
+  const sale = ticket('above-backing');
+  const ref = doc(seller, 'tickets', sale.id);
+  await assertSucceeds(setDoc(ref, sale));
+  assert.deepEqual((await assertSucceeds(getDoc(ref))).data(), sale);
+});
+
 test('seller can read only the operational draw and price data, never private configuration', async () => {
   const db = dbFor('seller-a');
   await assertSucceeds(getDocs(collection(db, 'draws')));

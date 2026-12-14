@@ -26,7 +26,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import com.byrios.balotaspa.core.formatCurrency
-import com.byrios.balotaspa.core.jsToFixed
+import com.byrios.balotaspa.core.jsNumberToString
 import com.byrios.balotaspa.ui.CaptureController
 import com.byrios.balotaspa.ui.capturable
 import java.io.File
@@ -84,9 +84,7 @@ internal object RptColor {
 internal fun reportSignedMoney(value: Double): String =
     "${if (value < 0) "-" else ""}$${formatCurrency(kotlin.math.abs(value))}"
 
-/** `Number.isInteger(x) ? x : x.toFixed(2)` used for piece counts. */
-internal fun reportPieces(value: Double): String =
-    if (value == Math.rint(value) && value.isFinite()) value.toLong().toString() else jsToFixed(value, 2)
+internal fun reportPieces(value: Double): String = jsNumberToString(value)
 
 /** `name.replace(/[^a-z0-9]+/gi, '-')` style sanitizing for file names. */
 internal fun reportSafeName(value: String): String =

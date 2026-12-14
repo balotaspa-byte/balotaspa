@@ -6,6 +6,7 @@ import com.byrios.balotaspa.core.Ticket
 import com.byrios.balotaspa.core.drawEntryGroupFromMap
 import com.byrios.balotaspa.core.drawFromMap
 import com.byrios.balotaspa.core.millisOf
+import com.byrios.balotaspa.core.normalizeTicketDrawEntries
 import com.byrios.balotaspa.core.ticketFromMap
 import com.byrios.balotaspa.core.toFixed2
 import com.google.firebase.firestore.DocumentSnapshot
@@ -156,12 +157,16 @@ internal fun archiveRecordFromSnapshot(doc: DocumentSnapshot): ArchiveRecord? {
 }
 
 /** Port of createArchivedTicket in ArchivePage.tsx. */
-internal fun archiveCreateTicket(record: ArchiveRecord): Ticket = record.ticketSnapshot.copy(
-    id = record.ticketId,
-    drawDay = record.ticketSnapshot.drawDay ?: runCatching { LocalDate.parse(record.businessDate).toEpochDay() }.getOrNull(),
-    drawIds = record.drawEntries.map { it.drawId },
-    drawNames = record.drawEntries.map { it.drawName },
-    drawId = record.drawEntries.firstOrNull()?.drawId ?: record.ticketSnapshot.drawIds.firstOrNull(),
-    drawEntries = record.drawEntries,
-    entries = record.drawEntries.flatMap { it.entries },
-)
+internal fun archiveCreateTicket(record: ArchiveRecord): Ticket {
+    val ticket = record.ticketSnapshot
+    val groups = record.drawEntries.ifEmpty { normalizeTicketDrawEntries(ticket) }
+    return ticket.copy(
+        id = record.ticketId,
+        drawDay = ticket.drawDay ?: runCatching { LocalDate.parse(record.businessDate).toEpochDay() }.getOrNull(),
+        drawIds = groups.map { it.drawId },
+        drawNames = groups.map { it.drawName },
+        drawId = groups.firstOrNull()?.drawId ?: ticket.drawIds.firstOrNull(),
+        drawEntries = groups,
+        entries = groups.flatMap { it.entries },
+    )
+}

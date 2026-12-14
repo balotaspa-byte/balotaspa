@@ -43,6 +43,8 @@ import com.byrios.balotaspa.ui.Brand
 import com.byrios.balotaspa.ui.Dialogs
 import com.byrios.balotaspa.ui.LIcon
 import com.byrios.balotaspa.ui.LocalStore
+import com.byrios.balotaspa.ui.LocalBacking
+import com.byrios.balotaspa.ui.BackingPending
 import com.byrios.balotaspa.ui.SelectOption
 import com.byrios.balotaspa.ui.Tracking
 import com.byrios.balotaspa.ui.Tw
@@ -78,12 +80,10 @@ fun DashboardPage() {
     val scopeUserId = if (scope == "user") selectedUserId.takeIf { it.isNotEmpty() } ?: sortedUsers.firstOrNull()?.id else null
     val scopeUser = scopeUserId?.let { id -> sortedUsers.firstOrNull { it.id == id } }
     val scopeLabel = if (scopeUser != null) "Usuario: ${scopeUser.name}" else "Global"
-    val tickets = store.tickets
-    val draws = store.draws
-    val settings = store.settings
+    val backing = LocalBacking.current ?: return BackingPending()
     val tick = rememberMinuteTick()
-    val data = remember(tickets, users, draws, settings, scopeUserId, tick) {
-        dashboardComputeData(tickets, users, draws, settings, scopeUserId)
+    val data = remember(backing, users, scopeUserId) {
+        dashboardComputeData(backing, users, scopeUserId)
     }
     val captureController = rememberCaptureController()
     var isSharing by remember { mutableStateOf(false) }
@@ -233,7 +233,7 @@ fun DashboardPage() {
             // Cards
             Column(Modifier.fillMaxWidth().padding(top = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    DashboardCard(LR.drawable.lucide_ic_receipt, "Ventas brutas", "$${formatCurrency(data.sales)}", Color.White, Modifier.weight(1f))
+                    DashboardCard(LR.drawable.lucide_ic_receipt, "Ventas respaldadas", "$${formatCurrency(data.sales)}", Color.White, Modifier.weight(1f))
                     DashboardCard(LR.drawable.lucide_ic_trophy, "Premios", dashboardMoney(data.prizes), Tw.rose300, Modifier.weight(1f))
                 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {

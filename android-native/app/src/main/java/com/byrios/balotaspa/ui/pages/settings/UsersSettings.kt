@@ -34,11 +34,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.byrios.balotaspa.core.AppUser
 import com.byrios.balotaspa.core.PASSWORD_SERVICE_SETUP
-import com.byrios.balotaspa.core.SaleLimits
 import com.byrios.balotaspa.core.StoreException
 import com.byrios.balotaspa.core.TEMPORARY_PASSWORD
 import com.byrios.balotaspa.core.UserRole
-import com.byrios.balotaspa.core.UserSaleLimits
 import com.byrios.balotaspa.ui.LIcon
 import com.byrios.balotaspa.ui.LocalStore
 import com.byrios.balotaspa.ui.PinValidationModal
@@ -50,7 +48,6 @@ import com.byrios.balotaspa.ui.TwSize
 import com.byrios.balotaspa.ui.WebButton
 import com.byrios.balotaspa.ui.WebClickable
 import com.byrios.balotaspa.ui.webText
-import com.google.firebase.firestore.FieldValue
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 import com.composables.icons.lucide.R as LR
@@ -59,13 +56,6 @@ private val USERS_ROLES = listOf(UserRole.VENDEDOR, UserRole.CEO)
 private val USERS_ROLE_OPTIONS = USERS_ROLES.map { SelectOption(it.name, it.label) }
 private val USERS_NON_DIGITS = Regex("\\D")
 
-/** Cantidad decimal positiva: solo dígitos y un punto (la coma se toma como punto). */
-private fun usersExcessDigits(text: String): String {
-    val clean = text.replace(',', '.').filter { it.isDigit() || it == '.' }
-    val dot = clean.indexOf('.')
-    val single = if (dot < 0) clean else clean.substring(0, dot + 1) + clean.substring(dot + 1).replace(".", "")
-    return single.take(9)
-}
 private val USERS_WHITESPACE = Regex("\\s")
 
 private enum class UsersShareResult { SHARED, COPIED, FAILED }
@@ -95,11 +85,6 @@ private data class UsersEditState(
     val commission: Double,
     val role: UserRole,
     val status: String,
-    /** Vacío = usa el límite global; "0" = sin límite. */
-    val limitPerNumber: String = "",
-    val limitTotal: String = "",
-    /** Piezas por número desde las que las ventas del usuario cuentan como excedente. Vacío o 0 = sin excedente propio. */
-    val excessThreshold: String = "",
 )
 
 /** Port of UsersSettingsSection.tsx. */
@@ -129,11 +114,6 @@ internal fun SettingsUsersSection() {
         updateError = null
         scope.launch {
             try {
-                val saleLimits = UserSaleLimits(
-                    perNumber = user.limitPerNumber.toLongOrNull()?.toDouble(),
-                    total = user.limitTotal.toLongOrNull()?.toDouble(),
-                )
-                val excessThreshold = user.excessThreshold.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0 }
                 store.updateUser(
                     user.id,
                     mapOf(
@@ -142,8 +122,6 @@ internal fun SettingsUsersSection() {
                         "commission" to user.commission,
                         "role" to user.role,
                         "status" to user.status,
-                        "saleLimits" to (saleLimits.takeUnless { it.isEmpty } ?: FieldValue.delete()),
-                        "excessThreshold" to (excessThreshold ?: FieldValue.delete()),
                     ),
                 )
                 editingUser = null
@@ -201,7 +179,6 @@ internal fun SettingsUsersSection() {
                         UsersEditForm(
                             state = editing,
                             onChange = { editingUser = it },
-                            globalLimits = store.settings.saleLimits.perSeller,
                             saving = savingUserId == user.id,
                             error = updateError,
                             onCancel = {
@@ -223,9 +200,6 @@ internal fun SettingsUsersSection() {
                                     commission = user.commission,
                                     role = user.role,
                                     status = user.status,
-                                    limitPerNumber = user.saleLimits?.perNumber?.let(::settingsJsNumber).orEmpty(),
-                                    limitTotal = user.saleLimits?.total?.let(::settingsJsNumber).orEmpty(),
-                                    excessThreshold = user.excessThreshold?.let(::settingsJsNumber).orEmpty(),
                                 )
                                 updateError = null
                             },
@@ -355,25 +329,6 @@ private fun UsersRow(user: AppUser, onShare: () -> Unit, onToggle: () -> Unit, o
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            user.saleLimits?.let { limits ->
-                Text(
-                    "Límite propio: " + listOfNotNull(
-                        limits.perNumber?.let { "${saleLimitText(it)} por número" },
-                        limits.total?.let { "${saleLimitText(it)} total" },
-                    ).joinToString(" · "),
-                    style = webText(TwSize.xs, FontWeight.Bold, Tw.amber400),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            user.excessThreshold?.let { threshold ->
-                Text(
-                    "Excedente propio: desde ${settingsJsNumber(threshold)} pz por número",
-                    style = webText(TwSize.xs, FontWeight.Bold, Tw.emerald300),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             UsersIconButton(LR.drawable.lucide_ic_share_2, Tw.slate500, onClick = onShare)
@@ -393,7 +348,6 @@ private fun UsersRow(user: AppUser, onShare: () -> Unit, onToggle: () -> Unit, o
 private fun UsersEditForm(
     state: UsersEditState,
     onChange: (UsersEditState) -> Unit,
-    globalLimits: SaleLimits,
     saving: Boolean,
     error: String?,
     onCancel: () -> Unit,
@@ -430,40 +384,6 @@ private fun UsersEditForm(
                 { value -> onChange(state.copy(role = UserRole.valueOf(value))) },
             )
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            SettingsField("Límite por número", Modifier.weight(1f)) {
-                SettingsInput(
-                    state.limitPerNumber,
-                    { onChange(state.copy(limitPerNumber = saleLimitDigits(it))) },
-                    placeholder = "Global: ${saleLimitText(globalLimits.perNumber)}",
-                    keyboardType = KeyboardType.Number,
-                )
-            }
-            SettingsField("Límite total", Modifier.weight(1f)) {
-                SettingsInput(
-                    state.limitTotal,
-                    { onChange(state.copy(limitTotal = saleLimitDigits(it))) },
-                    placeholder = "Global: ${saleLimitText(globalLimits.total)}",
-                    keyboardType = KeyboardType.Number,
-                )
-            }
-        }
-        Text(
-            "Piezas en el sorteo del día. Vacío = usa el límite global; 0 = sin límite.",
-            style = webText(TwSize.xs, FontWeight.Normal, Tw.slate400),
-        )
-        SettingsField("Excedente propio (piezas por número)") {
-            SettingsInput(
-                state.excessThreshold,
-                { onChange(state.copy(excessThreshold = usersExcessDigits(it))) },
-                placeholder = "Usar umbral del sorteo",
-                keyboardType = KeyboardType.Decimal,
-            )
-        }
-        Text(
-            "El usuario ve y comparte su excedente desde Reportes. Vacío o 0 = usar el umbral del sorteo.",
-            style = webText(TwSize.xs, FontWeight.Normal, Tw.slate400),
-        )
         if (error != null) {
             Text(error, style = webText(TwSize.xs, FontWeight.Bold, Tw.rose400))
         }

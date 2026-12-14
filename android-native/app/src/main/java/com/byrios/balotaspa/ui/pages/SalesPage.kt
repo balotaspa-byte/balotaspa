@@ -71,7 +71,6 @@ import com.byrios.balotaspa.core.generateId
 import com.byrios.balotaspa.core.getCurrentTimeMinutes
 import com.byrios.balotaspa.core.getCustomerDisplayName
 import com.byrios.balotaspa.core.getDrawStatus
-import com.byrios.balotaspa.core.currentDrawDay
 import com.byrios.balotaspa.core.isRegularDraw
 import com.byrios.balotaspa.core.jsNumberToString
 import com.byrios.balotaspa.core.jsParseInt
@@ -177,10 +176,6 @@ fun SalesPage() {
     val price = salesResolvePrice(chancePrices, selectedPriceId)
     val currentPricePerUnit = price?.value ?: settings.pricePerTime
 
-    LaunchedEffect(mainDraw?.id, mainDraw?.currentDrawDay(), settings.saleLimits.shared, store.resumeTick) {
-        mainDraw?.id?.let { store.refreshSharedSaleCounter(it) }
-    }
-
     fun handleQuickPaste(entries: List<Entry>) {
         val draw = mainDraw
         if (draw == null || !isChanceSale(entries)) {
@@ -192,11 +187,6 @@ fun SalesPage() {
             val index = next.indexOfFirst { it.number == entry.number && it.priceId == entry.priceId }
             if (index < 0) next.add(salesSanitizeEntry(entry))
             else next[index] = next[index].copy(pieces = next[index].pieces + entry.pieces, amount = toFixed2(next[index].amount + entry.amount))
-        }
-        val limitCheck = store.checkDraftSaleLimits(draw.id, next)
-        if (!limitCheck.success) {
-            Dialogs.alert(limitCheck.message ?: "Se alcanzó el límite de ventas de este sorteo.")
-            return
         }
         drawEntryMap = mapOf(draw.id to next)
         isQuickPasteOpen = false
@@ -296,11 +286,6 @@ fun SalesPage() {
         if (index < 0) entries.add(entry)
         else if (editingEntryId != null) entries[index] = entry
         else entries[index] = entries[index].copy(pieces = entries[index].pieces + pieces, amount = toFixed2(entries[index].amount + entry.amount))
-        val limitCheck = store.checkDraftSaleLimits(draw.id, entries)
-        if (!limitCheck.success) {
-            Dialogs.alert(limitCheck.message ?: "Se alcanzó el límite de ventas de este sorteo.")
-            return
-        }
         drawEntryMap = mapOf(draw.id to entries)
         handleReset()
     }
@@ -448,22 +433,6 @@ fun SalesPage() {
                         Text("NÚMERO", style = salesText(TwSize.xs, FontWeight.Bold, tracking = Tracking.wider))
                         Spacer(Modifier.height(4.dp))
                         Text(numberInput.ifEmpty { "--" }, style = salesText(TwSize.x3l, FontWeight.Black, tracking = Tracking.widest, leadingNone = true))
-                        val remaining = if (mainDraw != null && numberInput.length == 2) {
-                            store.remainingSalePieces(
-                                mainDraw.id,
-                                numberInput,
-                                drawEntryMap[mainDraw.id].orEmpty().filter { it.id != editingEntryId },
-                            )
-                        } else {
-                            null
-                        }
-                        if (remaining != null) {
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                if (remaining <= 0.0) "BLOQUEADO" else "Disponible: ${jsNumberToString(remaining)}",
-                                style = salesText(TwSize.x10, FontWeight.Bold, if (remaining <= 0.0) Tw.rose400 else Tw.emerald400, Tracking.tight),
-                            )
-                        }
                     }
 
                     val amountActive = activeInput == SalesInputTarget.AMOUNT

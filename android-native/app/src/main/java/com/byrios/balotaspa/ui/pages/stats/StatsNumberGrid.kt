@@ -11,27 +11,20 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import com.byrios.balotaspa.core.getWinningPosition
-import com.byrios.balotaspa.ui.pages.sales.TicketsForNumberModal
 
 /** Port of StatsNumberGrid.tsx (10x10 grid, max-w-[310px]). */
 @Composable
 internal fun StatsNumberGrid(
-    drawId: String,
     salesByNumber: Map<String, Double>,
     results: List<String>?,
-    userId: String? = null,
+    onSelectNumber: (String) -> Unit,
 ) {
-    var selectedNumber by remember { mutableStateOf<String?>(null) }
     val maxAmount = salesByNumber.values.maxOrNull() ?: 0.0
     val shape = RoundedCornerShape(8.dp)
 
@@ -58,7 +51,7 @@ internal fun StatsNumberGrid(
                             isWinner = resultIndex >= 0,
                             position = if (resultIndex >= 0) getWinningPosition(resultIndex) else null,
                             maxAmount = maxAmount,
-                            onClick = { if ((salesByNumber[num] ?: 0.0) > 0) selectedNumber = num },
+                            onClick = { if (amount > 0) onSelectNumber(num) },
                             modifier = Modifier.weight(1f),
                         )
                     }
@@ -67,7 +60,4 @@ internal fun StatsNumberGrid(
         }
     }
 
-    selectedNumber?.let { number ->
-        TicketsForNumberModal(drawId = drawId, number = number, userId = userId, onClose = { selectedNumber = null })
-    }
 }

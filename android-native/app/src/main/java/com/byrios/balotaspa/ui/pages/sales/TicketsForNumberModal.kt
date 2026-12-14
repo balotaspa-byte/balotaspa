@@ -36,79 +36,30 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
-import com.byrios.balotaspa.core.Entry
-import com.byrios.balotaspa.core.GameType
+import com.byrios.balotaspa.core.Draw
 import com.byrios.balotaspa.core.Ticket
 import com.byrios.balotaspa.core.formatCurrency
-import com.byrios.balotaspa.core.formatPlayNumberForDisplay
 import com.byrios.balotaspa.core.getCustomerDisplayName
 import com.byrios.balotaspa.core.jsNumberToString
-import com.byrios.balotaspa.core.normalizePale
-import com.byrios.balotaspa.core.normalizeTicketDrawEntries
 import com.byrios.balotaspa.ui.Brand
 import com.byrios.balotaspa.ui.LIcon
-import com.byrios.balotaspa.ui.LocalStore
 import com.byrios.balotaspa.ui.Tw
 import com.byrios.balotaspa.ui.TwSize
 import com.byrios.balotaspa.ui.WebClickable
 import com.byrios.balotaspa.ui.WebModal
 import com.byrios.balotaspa.ui.webText
 import com.byrios.balotaspa.ui.pages.ticket.TicketModal
+import com.byrios.balotaspa.ui.pages.stats.NumberTicketSale
 import com.composables.icons.lucide.R as LR
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private data class TicketsForNumberInfo(val ticket: Ticket, val totalAmount: Double, val totalPieces: Double)
-
 private val TicketsForNumberGradient = Brush.verticalGradient(listOf(Color(0xFF2A1C43), Color(0xFF170D2C)))
 
-/** Port of src/components/Sales/TicketsForNumberModal.tsx. [userId] limits the list to one seller's tickets. */
 @Composable
-fun TicketsForNumberModal(drawId: String, number: String, entryType: GameType? = null, userId: String? = null, onClose: () -> Unit) {
-    val store = LocalStore.current
-    val tickets = store.tickets
-    val draws = store.draws
-    var ticketToShow by remember { mutableStateOf<Ticket?>(null) }
-
-    val draw = remember(draws, drawId) { draws.find { it.id == drawId } } ?: return
-    val isSpecialDraw = draw.drawType == "special"
-
-    val relevantTicketsInfo = remember(tickets, drawId, number, draw, entryType, userId) {
-        fun matches(entry: Entry): Boolean {
-            val chanceNumber = if (isSpecialDraw) entry.number else if (entry.number.length == 4) entry.number.takeLast(2) else entry.number
-            if (entryType != null) {
-                if (entry.type != entryType) return false
-                return when (entryType) {
-                    GameType.PALE -> normalizePale(entry.number) == normalizePale(number)
-                    GameType.BILLETE, GameType.BILLETE_ESPECIAL -> entry.number == number
-                    GameType.CHANCE -> chanceNumber == number
-                }
-            }
-            return when (entry.type) {
-                GameType.CHANCE -> chanceNumber == number
-                GameType.PALE -> {
-                    val n1 = entry.number.take(2)
-                    val n2 = if (entry.number.length > 2) entry.number.substring(2, minOf(4, entry.number.length)) else ""
-                    n1 == number || n2 == number
-                }
-                GameType.BILLETE, GameType.BILLETE_ESPECIAL -> entry.number.takeLast(2) == number
-            }
-        }
-
-        tickets.mapNotNull { ticket ->
-            if (userId != null && ticket.userId != userId) return@mapNotNull null
-            val entriesForNumber = normalizeTicketDrawEntries(ticket)
-                .filter { it.drawId == drawId }
-                .flatMap { it.entries }
-                .filter { matches(it) }
-            if (entriesForNumber.isEmpty()) return@mapNotNull null
-            val totalAmount = entriesForNumber.sumOf { it.amount }
-            val totalPieces = entriesForNumber.sumOf { it.pieces }
-            TicketsForNumberInfo(ticket, totalAmount, totalPieces).takeIf { it.totalAmount > 0 }
-        }
-    }
-
+internal fun TicketsForNumberModal(draw: Draw, number: String, items: List<NumberTicketSale>, onClose: () -> Unit) {
+    var ticketToShow by remember(draw.id, number) { mutableStateOf<Ticket?>(null) }
     val maxPanelHeight = (LocalConfiguration.current.screenHeightDp * 0.8f).dp
     val timeFormat = remember { SimpleDateFormat("hh:mm a", Locale.US) }
 
@@ -145,7 +96,7 @@ fun TicketsForNumberModal(drawId: String, number: String, entryType: GameType? =
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
-                            formatPlayNumberForDisplay(number, entryType?.wire),
+                            number,
                             style = webText(TwSize.xl, FontWeight.Black, Brand.primary),
                             maxLines = 1,
                         )
@@ -157,7 +108,7 @@ fun TicketsForNumberModal(drawId: String, number: String, entryType: GameType? =
                             style = webText(TwSize.lg, FontWeight.Bold, Color.White).copy(lineHeight = TwSize.lg * 1.25f),
                         )
                         Text(
-                            if (entryType != null) "Tickets con jugada ${entryType.wire}" else "Clientes que compraron el $number",
+                            "Clientes que compraron el $number",
                             style = webText(TwSize.xs, FontWeight.Normal, Tw.slate400),
                         )
                     }
@@ -180,8 +131,8 @@ fun TicketsForNumberModal(drawId: String, number: String, entryType: GameType? =
                     .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                if (relevantTicketsInfo.isNotEmpty()) {
-                    relevantTicketsInfo.forEach { info ->
+                if (items.isNotEmpty()) {
+                    items.forEach { info ->
                         val rowShape = RoundedCornerShape(12.dp)
                         Row(
                             Modifier

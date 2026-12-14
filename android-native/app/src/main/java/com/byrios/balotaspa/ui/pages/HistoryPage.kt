@@ -43,19 +43,18 @@ import androidx.compose.ui.unit.sp
 import com.byrios.balotaspa.core.DrawStatus
 import com.byrios.balotaspa.core.Ticket
 import com.byrios.balotaspa.core.UserRole
-import com.byrios.balotaspa.core.calculateTicketPayoutForDraw
-import com.byrios.balotaspa.core.calculateTicketSalesForDraw
+import com.byrios.balotaspa.core.principalTotals
 import com.byrios.balotaspa.core.formatCurrency
 import com.byrios.balotaspa.core.getCustomerDisplayName
 import com.byrios.balotaspa.core.getDrawStatus
 import com.byrios.balotaspa.core.getNearestOpenDrawId
-import com.byrios.balotaspa.core.hasCompleteDrawResults
 import com.byrios.balotaspa.core.rememberMinuteTick
 import com.byrios.balotaspa.core.sortDrawsByActivity
-import com.byrios.balotaspa.core.toFixed2
 import com.byrios.balotaspa.ui.Brand
 import com.byrios.balotaspa.ui.LIcon
 import com.byrios.balotaspa.ui.LocalStore
+import com.byrios.balotaspa.ui.LocalBacking
+import com.byrios.balotaspa.ui.BackingPending
 import com.byrios.balotaspa.ui.SelectOption
 import com.byrios.balotaspa.ui.Tracking
 import com.byrios.balotaspa.ui.Tw
@@ -79,7 +78,7 @@ fun HistoryPage() {
     val clockTick = rememberMinuteTick(store.resumeTick)
     val allTickets = store.tickets
     val draws = store.draws
-    val settings = store.settings
+    val backing = LocalBacking.current ?: return BackingPending()
     val currentUser = store.currentUser
     val users = store.users
     val isTicketsRefreshing = store.isTicketsRefreshing
@@ -89,16 +88,12 @@ fun HistoryPage() {
     val isReadOnly = viewUserId != null && viewUserId != currentUser?.id
     val viewedUserId = if (isReadOnly) viewUserId else currentUser?.id
     val tickets = remember(allTickets, viewedUserId) { allTickets.filter { it.userId == viewedUserId } }
-    val viewedTotals = remember(tickets) {
-        val sales = tickets.sumOf { it.total }
-        val commission = toFixed2(tickets.sumOf { it.commission })
-        val prizes = tickets.sumOf { it.totalPrize ?: 0.0 }
-        listOf(sales, commission, prizes, toFixed2(sales - commission - prizes))
-    }
+    val principal = remember(backing, viewedUserId) { backing.filter { it.ticket.userId == viewedUserId } }
+    val viewedTotals = remember(principal) { principal.principalTotals() }
     var expandedDrawId by remember { mutableStateOf<String?>(null) }
     var previewTicket by remember { mutableStateOf<Ticket?>(null) }
     var shareOptionsTicket by remember { mutableStateOf<Ticket?>(null) }
-    var cachedDrawHistory by remember { mutableStateOf<List<HistoryDrawItem>>(emptyList()) }
+    var cachedDrawHistory by remember(viewedUserId) { mutableStateOf<List<HistoryDrawItem>>(emptyList()) }
 
     fun handleShareClick(ticket: Ticket) {
         if (ticket.drawIds.size > 1) shareOptionsTicket = ticket else previewTicket = ticket
@@ -124,22 +119,17 @@ fun HistoryPage() {
         }
     }
 
-    val drawHistoryFresh = remember(draws, sortedTicketsByDraw, clockTick, settings) {
+    val drawHistoryFresh = remember(draws, sortedTicketsByDraw, clockTick, principal) {
+        val byDraw = principal.groupBy { it.draw.id }
         val grouped = draws.mapNotNull { draw ->
             val drawTickets = sortedTicketsByDraw[draw.id].orEmpty()
             if (drawTickets.isEmpty()) return@mapNotNull null
-            val totalSold = drawTickets.sumOf { calculateTicketSalesForDraw(it, draw.id) }
-            val totalPrizes = if (hasCompleteDrawResults(draw)) {
-                drawTickets.sumOf { calculateTicketPayoutForDraw(it, draw, settings) }
-            } else {
-                0.0
-            }
-            if (totalSold <= 0) return@mapNotNull null
+            val totals = byDraw[draw.id].orEmpty().principalTotals()
             HistoryDrawItem(
                 draw = draw,
                 status = if (getDrawStatus(draw) == DrawStatus.CLOSED) DrawStatus.CLOSED else DrawStatus.OPEN,
-                totalSold = totalSold,
-                totalPrizes = totalPrizes,
+                totalSold = totals.sales,
+                totalPrizes = totals.prizes,
                 tickets = drawTickets,
             )
         }
@@ -202,7 +192,8 @@ fun HistoryPage() {
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 9.dp),
                             )
                             if (isReadOnly) {
-                                val (sales, commission, prizes, utility) = viewedTotals
+                                val (sales, prizes, commission) = viewedTotals
+                                val utility = viewedTotals.utility
                                 val cards = listOf(
                                     HistoryTotalCard("Ventas", sales, Color.White),
                                     HistoryTotalCard("Comisión", commission, Tw.orange400),

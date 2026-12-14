@@ -49,12 +49,11 @@ import com.byrios.balotaspa.ui.Tw
 import com.byrios.balotaspa.ui.TwSize
 import com.byrios.balotaspa.ui.WebClickable
 import com.byrios.balotaspa.ui.WebPullToRefresh
+import com.byrios.balotaspa.ui.pages.settings.SettingsBackingSection
 import com.byrios.balotaspa.ui.pages.settings.SettingsChancePricesSection
 import com.byrios.balotaspa.ui.pages.settings.SettingsDrawsSection
-import com.byrios.balotaspa.ui.pages.settings.SettingsExcessSection
 import com.byrios.balotaspa.ui.pages.settings.SettingsPrinterSection
 import com.byrios.balotaspa.ui.pages.settings.SettingsProfileSection
-import com.byrios.balotaspa.ui.pages.settings.SettingsSaleLimitsSection
 import com.byrios.balotaspa.ui.pages.settings.SettingsUsersSection
 import com.byrios.balotaspa.ui.webText
 import com.composables.icons.lucide.R as LR
@@ -65,8 +64,7 @@ private val SETTINGS_TABS = listOf(
     SettingsTabDef("draws", "Sorteos", LR.drawable.lucide_ic_clock, true),
     SettingsTabDef("users", "Usuarios", LR.drawable.lucide_ic_users, true),
     SettingsTabDef("chances", "Chances", LR.drawable.lucide_ic_tag, true),
-    SettingsTabDef("excess", "Excedentes", LR.drawable.lucide_ic_chart_column, true),
-    SettingsTabDef("limits", "Límites", LR.drawable.lucide_ic_ban, true),
+    SettingsTabDef("backing", "Respaldos", LR.drawable.lucide_ic_shield_check, true),
     SettingsTabDef("devices", "Dispositivos", LR.drawable.lucide_ic_bluetooth, false),
     SettingsTabDef("profile", "Mi Perfil", LR.drawable.lucide_ic_shield_check, false),
 )
@@ -112,8 +110,7 @@ fun SettingsPage() {
                             "draws" -> SettingsDrawsSection()
                             "users" -> SettingsUsersSection()
                             "chances" -> SettingsChancePricesSection()
-                            "excess" -> SettingsExcessSection()
-                            "limits" -> SettingsSaleLimitsSection()
+                            "backing" -> SettingsBackingSection()
                             "devices" -> SettingsPrinterSection()
                             "profile" -> SettingsProfileSection()
                         }

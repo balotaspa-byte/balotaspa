@@ -47,12 +47,11 @@ import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import com.byrios.balotaspa.core.Draw
 import com.byrios.balotaspa.core.DrawStatus
-import com.byrios.balotaspa.core.Entry
 import com.byrios.balotaspa.core.Page
-import com.byrios.balotaspa.core.PrizeResult
 import com.byrios.balotaspa.core.Ticket
-import com.byrios.balotaspa.core.calculateEntryPrize
-import com.byrios.balotaspa.core.calculateTicketPayoutForDraw
+import com.byrios.balotaspa.core.BackedTicket
+import com.byrios.balotaspa.core.UserRole
+import com.byrios.balotaspa.ui.LocalBacking
 import com.byrios.balotaspa.core.formatAMPM
 import com.byrios.balotaspa.core.formatCurrency
 import com.byrios.balotaspa.core.formatPlayNumberForDisplay
@@ -61,7 +60,6 @@ import com.byrios.balotaspa.core.getDrawStatus
 import com.byrios.balotaspa.core.isChanceSale
 import com.byrios.balotaspa.core.getEntriesForDraw
 import com.byrios.balotaspa.core.getTicketSubtotalForDraw
-import com.byrios.balotaspa.core.hasCompleteDrawResults
 import com.byrios.balotaspa.core.jsNumberToString
 import com.byrios.balotaspa.core.rememberMinuteTick
 import com.byrios.balotaspa.ui.Brand
@@ -91,8 +89,6 @@ private val HISTORY_TIME: DateTimeFormatter = DateTimeFormatter.ofPattern("hh:mm
 private fun historyTicketTime(timestamp: Long): String =
     HISTORY_TIME.format(Instant.ofEpochMilli(timestamp).atZone(ZoneId.systemDefault()))
 
-private data class HistoryTicketWithPrize(val ticket: Ticket, val calculatedTotalPrize: Double)
-
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun DrawHistoryDetail(
@@ -114,8 +110,9 @@ internal fun DrawHistoryDetail(
     var deleteSuccessKey by remember { mutableIntStateOf(0) }
 
     val draws = store.draws
-    val settings = store.settings
     val currentDraw = draws.firstOrNull { it.id == drawId }
+    val backing = LocalBacking.current.orEmpty()
+    val isSeller = store.currentUser?.role == UserRole.VENDEDOR
 
     LaunchedEffect(deleteSuccessKey) {
         if (deleteSuccessKey > 0) {
@@ -124,30 +121,11 @@ internal fun DrawHistoryDetail(
         }
     }
 
-    fun prizeForEntry(entry: Entry): PrizeResult {
-        val draw = currentDraw ?: return PrizeResult(0.0, null)
-        return calculateEntryPrize(entry, draw, settings)
-    }
-
-    val sortedTickets = remember(tickets, drawId, draws, settings) {
-        val draw = draws.firstOrNull { it.id == drawId }
-        val withPrizes = tickets.map { ticket ->
-            HistoryTicketWithPrize(ticket, if (draw != null) calculateTicketPayoutForDraw(ticket, draw, settings) else 0.0)
-        }
-        val hasDrawResults = draw != null && hasCompleteDrawResults(draw)
-        if (hasDrawResults) {
-            withPrizes.sortedWith { a, b ->
-                val aIsWinner = a.calculatedTotalPrize > 0
-                val bIsWinner = b.calculatedTotalPrize > 0
-                when {
-                    aIsWinner != bIsWinner -> if (aIsWinner) -1 else 1
-                    aIsWinner && a.calculatedTotalPrize != b.calculatedTotalPrize -> b.calculatedTotalPrize.compareTo(a.calculatedTotalPrize)
-                    else -> b.ticket.timestamp.compareTo(a.ticket.timestamp)
-                }
-            }
-        } else {
-            withPrizes.sortedByDescending { it.ticket.timestamp }
-        }
+    val sortedTickets = remember(tickets, backing, drawId) {
+        val ids = tickets.mapTo(hashSetOf()) { it.id }
+        backing.filter { it.draw.id == drawId && it.ticket.id in ids }.sortedWith(
+            compareByDescending<BackedTicket> { it.customerPrize }.thenByDescending { it.ticket.timestamp },
+        )
     }
 
     val totalPages = ceil(sortedTickets.size / HISTORY_ITEMS_PER_PAGE.toDouble()).toInt()
@@ -236,7 +214,7 @@ internal fun DrawHistoryDetail(
 
         currentTickets.forEach { item ->
             val ticket = item.ticket
-            val hasPrize = item.calculatedTotalPrize > 0
+            val hasPrize = item.customerPrize > 0
             val editableDrawIds = getEditableDrawIds(ticket)
             val canReuse = !readOnly && currentDraw?.isSpecial == false && isChanceSale(getEntriesForDraw(ticket, drawId))
             val canEditCurrentDraw = canReuse && drawId in editableDrawIds
@@ -298,7 +276,7 @@ internal fun DrawHistoryDetail(
                     Spacer(Modifier.width(8.dp))
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
-                            "V $${formatCurrency(getTicketSubtotalForDraw(ticket, drawId))}",
+                            "V $${formatCurrency(if (isSeller) getTicketSubtotalForDraw(ticket, drawId) else item.sales)}",
                             style = webText(11.sp, FontWeight.Bold, Color.White),
                             maxLines = 1,
                             softWrap = false,
@@ -315,14 +293,14 @@ internal fun DrawHistoryDetail(
                                 LIcon(LR.drawable.lucide_ic_trophy, size = 11.dp, tint = HistoryColors.slate950)
                                 Spacer(Modifier.width(4.dp))
                                 Text(
-                                    "Premio $${formatCurrency(item.calculatedTotalPrize)}",
+                                    "Cliente: $${formatCurrency(item.customerPrize)}",
                                     style = webText(11.sp, FontWeight.Black, HistoryColors.slate950).copy(lineHeight = 11.sp),
                                     maxLines = 1,
                                     softWrap = false,
                                 )
                             }
                         }
-                        if (isMulti) {
+                        if (isMulti && isSeller) {
                             val lineColor = if (hasPrize) Color.White.copy(alpha = 0.25f) else Color.White.copy(alpha = 0.10f)
                             Text(
                                 "Total $${formatCurrency(ticket.total)}",
@@ -340,6 +318,10 @@ internal fun DrawHistoryDetail(
                     }
                 }
 
+                if (isSeller && hasPrize) {
+                    Text("Principal: $${formatCurrency(item.prize)} · Excedente: $${formatCurrency(item.excessPrize)}",
+                        style = webText(11.sp, FontWeight.Bold, HistoryColors.yellow100))
+                }
                 val dividerColor = if (hasPrize) Color.Black.copy(alpha = 0.70f) else Color.White.copy(alpha = 0.05f)
                 Row(
                     Modifier
@@ -393,8 +375,10 @@ internal fun DrawHistoryDetail(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    getEntriesForDraw(ticket, drawId).forEach { entry ->
-                        val entryPrize = prizeForEntry(entry).prize
+                    item.plays.forEach { play ->
+                        if (!isSeller && play.pieces <= 0) return@forEach
+                        val entry = play.entry
+                        val entryPrize = if (isSeller) play.customerPrize else play.prize
                         val isWinner = entryPrize > 0
                         Column(
                             Modifier
@@ -403,13 +387,13 @@ internal fun DrawHistoryDetail(
                                 .padding(horizontal = 4.dp, vertical = 2.dp),
                         ) {
                             Text(
-                                "${formatPlayNumberForDisplay(entry.number, entry.type)} x${jsNumberToString(entry.pieces)}",
+                                "${formatPlayNumberForDisplay(entry.number, entry.type)} x${jsNumberToString(if (isSeller) entry.pieces else play.pieces)}",
                                 style = webText(13.sp, FontWeight.Bold, if (isWinner) HistoryColors.yellow100 else Color.White, Tracking.tight)
                                     .copy(lineHeight = 16.sp),
                             )
                             Text(
                                 buildAnnotatedString {
-                                    append("$${formatCurrency(entry.amount)}")
+                                    append("$${formatCurrency(if (isSeller) entry.amount else play.sales)}")
                                     if (isWinner) {
                                         withStyle(SpanStyle(color = Tw.amber300, fontWeight = FontWeight.Bold)) {
                                             append(" +${formatCurrency(entryPrize)}")

@@ -28,8 +28,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -53,18 +56,27 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.byrios.balotaspa.core.AppUser
+import com.byrios.balotaspa.core.BackedTicket
 import com.byrios.balotaspa.core.UserRole
+import com.byrios.balotaspa.core.allocateBacking
 import com.byrios.balotaspa.core.formatCurrency
+import com.byrios.balotaspa.core.getCustomerDisplayName
 import com.byrios.balotaspa.core.getBusinessDate
+import com.byrios.balotaspa.core.isRegularDraw
 import com.byrios.balotaspa.core.jsNumberToString
+import com.byrios.balotaspa.core.panamaDay
+import com.byrios.balotaspa.core.rememberMinuteTick
 import com.byrios.balotaspa.core.toFixed2
 import com.byrios.balotaspa.ui.Brand
 import com.byrios.balotaspa.ui.Dialogs
 import com.byrios.balotaspa.ui.LIcon
+import com.byrios.balotaspa.ui.LocalBacking
 import com.byrios.balotaspa.ui.LocalStore
 import com.byrios.balotaspa.ui.Tracking
 import com.byrios.balotaspa.ui.Tw
 import com.byrios.balotaspa.ui.TwSize
+import com.byrios.balotaspa.ui.pages.archives.ArchiveScope
 import com.byrios.balotaspa.ui.pages.reports.ReportHiddenCapture
 import com.byrios.balotaspa.ui.pages.reports.SettlementPdfData
 import com.byrios.balotaspa.ui.pages.reports.SettlementReportTotals
@@ -74,7 +86,15 @@ import com.byrios.balotaspa.ui.pages.reports.reportLocaleDate
 import com.byrios.balotaspa.ui.pages.reports.reportShareBitmap
 import com.byrios.balotaspa.ui.pages.reports.reportShareFile
 import com.byrios.balotaspa.ui.pages.settlement.SettlementReceipt
+import com.byrios.balotaspa.ui.pages.settlement.SettlementStats
+import com.byrios.balotaspa.ui.pages.settlement.SettlementHistory
+import com.byrios.balotaspa.ui.pages.settlement.HistoricalResults
+import com.byrios.balotaspa.ui.pages.settlement.ArchiveDatePicker
+import com.byrios.balotaspa.ui.pages.settlement.ArchiveError
+import com.byrios.balotaspa.ui.pages.settlement.rememberArchiveRead
+import com.byrios.balotaspa.ui.pages.settlement.readSettlementHistory
 import com.byrios.balotaspa.ui.pages.settlement.settlementComputeStats
+import com.byrios.balotaspa.ui.pages.ticket.TicketModal
 import com.byrios.balotaspa.ui.rememberCaptureController
 import com.byrios.balotaspa.ui.webText
 import java.time.LocalDate
@@ -82,22 +102,28 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import com.composables.icons.lucide.R as LR
 
-/** Port of SettlementPage.tsx (Liquidación final). */
+internal fun settlementOwner(user: AppUser, scope: String): String? = when {
+    user.role != UserRole.CEO || scope == "local" -> user.id
+    scope == "global" -> null
+    else -> scope
+}
+
 @Composable
 fun SettlementPage() {
     val store = LocalStore.current
     val currentUser = store.currentUser ?: return
     val users = store.users
-    val tickets = store.tickets
     val draws = store.draws
-    val settings = store.settings
     val isCEO = currentUser.role == UserRole.CEO
-    val context = LocalContext.current
-    val coroutineScope = rememberCoroutineScope()
     var scope by rememberSaveable(currentUser.id, isCEO) { mutableStateOf("local") }
-    var isExporting by remember { mutableStateOf(false) }
-    var isSharingImage by remember { mutableStateOf(false) }
-    val captureController = rememberCaptureController()
+    val minute = rememberMinuteTick(store.resumeTick)
+    val today = remember(minute) { LocalDate.ofEpochDay(panamaDay()) }
+    val liveDate = store.activeDrawDay?.let(LocalDate::ofEpochDay)
+        ?: if (draws.any { isRegularDraw(it) && it.scheduleDays != null }) today else LocalDate.parse(getBusinessDate())
+    var pickedDate by rememberSaveable(currentUser.id, isCEO) { mutableStateOf<String?>(null) }
+    val date = pickedDate?.let(LocalDate::parse) ?: liveDate
+    val live = date == liveDate
+    var showPicker by remember { mutableStateOf(false) }
 
     val otherUsers = remember(users, currentUser.id) {
         users.filter { it.id != currentUser.id }.sortedWith { a, b -> reportDefaultCollator.compare(a.name, b.name) }
@@ -107,16 +133,82 @@ fun SettlementPage() {
         "local" -> currentUser.name.ifEmpty { currentUser.username }
         else -> users.firstOrNull { it.id == scope }?.name?.takeIf { it.isNotEmpty() } ?: "Usuario"
     }
-    if (!store.ticketsLoaded || (isCEO && scope != "local" && users.isEmpty())) {
+    if (showPicker) ArchiveDatePicker(date, onDismiss = { showPicker = false }) {
+        pickedDate = it.takeUnless { selected -> selected == liveDate }?.toString()
+        showPicker = false
+    }
+    Column(Modifier.fillMaxSize().background(Brand.darkBg)) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = { showPicker = true }, modifier = Modifier.weight(1f)) {
+                LIcon(LR.drawable.lucide_ic_calendar, size = 16.dp, tint = Brand.primary)
+                Spacer(Modifier.width(6.dp))
+                Text(reportLocaleDate(date), style = webText(TwSize.xs, FontWeight.Bold, Color.White))
+            }
+            if (isCEO) SettlementScopeSelect(
+                value = scope,
+                options = listOf("local" to "Mi cuenta") + otherUsers.map { it.id to it.name } + listOf("global" to "Todos"),
+                onSelect = { scope = it },
+            )
+        }
+        if (!live) TextButton(onClick = { pickedDate = null }) { Text("Volver al sorteo en curso") }
+        key(currentUser.id, currentUser.role, date, scope, live) {
+            DatedSettlement(currentUser, scope, scopeLabel, date, today, live)
+        }
+    }
+}
+
+@Composable
+private fun DatedSettlement(currentUser: AppUser, scope: String, scopeLabel: String, date: LocalDate, today: LocalDate, live: Boolean) {
+    val store = LocalStore.current
+    val isCEO = currentUser.role == UserRole.CEO
+    val users = store.users
+    val draws = store.draws
+    val settings = store.settings
+    val noteStyle = webText(TwSize.sm, FontWeight.Bold, Tw.slate300)
+    if ((live && !store.ticketsLoaded) || (isCEO && scope != "local" && users.isEmpty())) {
         Text("Faltan datos de ventas o vendedores para calcular la liquidación. Verifica la conexión.",
-            modifier = Modifier.padding(16.dp), style = webText(TwSize.sm, FontWeight.Bold, Tw.slate300))
+            modifier = Modifier.padding(16.dp), style = noteStyle)
         return
     }
-    val stats = remember(tickets, users, draws, settings, scope, currentUser) {
-        settlementComputeStats(tickets, users, draws, settings, scope, currentUser)
+    if (!live && date >= today) {
+        Text("No hay liquidación disponible para esa fecha.", modifier = Modifier.padding(16.dp), style = noteStyle)
+        return
     }
+    val owner = settlementOwner(currentUser, scope)
+    val history = if (live) null else {
+        var attempt by remember { mutableIntStateOf(0) }
+        val read = rememberArchiveRead(attempt, failure = "No se pudo obtener el detalle completo de la liquidación.") {
+            readSettlementHistory(date, ArchiveScope(currentUser, owner ?: "all"))
+        }
+        if (read.error != null) {
+            ArchiveError(read.error) { attempt++ }
+            return
+        }
+        if (read.data == null) {
+            Text("Cargando liquidación…", modifier = Modifier.padding(16.dp), style = noteStyle)
+            return
+        }
+        read.data
+    }
+    val backing = if (history != null) remember(history, draws, settings, users, currentUser, date) {
+        allocateBacking(history.tickets, history.drawsForCoverage(draws), users + currentUser, settings,
+            date.toEpochDay(), useStoredPrizes = true)
+    } else LocalBacking.current
+    if (backing == null) return com.byrios.balotaspa.ui.BackingPending()
+    val scoped = remember(backing, owner) { if (owner == null) backing else backing.filter { it.ticket.userId == owner } }
+    SettlementDetails(remember(scoped) { settlementComputeStats(scoped) }, date.toString(), scopeLabel, isCEO,
+        archiveRows = if (live) null else scoped, history = history)
+}
+
+@Composable
+private fun SettlementDetails(stats: SettlementStats, businessDate: String, scopeLabel: String, isCEO: Boolean,
+                              archiveRows: List<BackedTicket>?, history: SettlementHistory?) {
+    val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
+    var isExporting by remember { mutableStateOf(false) }
+    var isSharingImage by remember { mutableStateOf(false) }
+    val captureController = rememberCaptureController()
     val isLiquidationPositive = stats.netProfit >= 0
-    val businessDate = store.activeDrawDay?.let { LocalDate.ofEpochDay(it).toString() } ?: getBusinessDate()
 
     fun handleShareSettlementImage() {
         if (!isCEO) return
@@ -214,17 +306,11 @@ fun SettlementPage() {
                         Text("LIQUIDACIÓN FINAL", style = webText(TwSize.sm, FontWeight.Black, Color.White))
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            reportLocaleDate(runCatching { LocalDate.parse(businessDate) }.getOrElse { LocalDate.now() }),
+                            scopeLabel,
                             style = webText(TwSize.x10, FontWeight.Bold, Tw.slate400),
                         )
                     }
                     if (isCEO) {
-                        Spacer(Modifier.width(8.dp))
-                        SettlementScopeSelect(
-                            value = scope,
-                            options = listOf("local" to "Mi cuenta") + otherUsers.map { it.id to it.name } + listOf("global" to "Todos"),
-                            onSelect = { scope = it },
-                        )
                         Spacer(Modifier.width(8.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                             val iconShape = RoundedCornerShape(8.dp)
@@ -245,8 +331,12 @@ fun SettlementPage() {
                     }
                 }
                 Box(Modifier.fillMaxWidth().height(1.dp).background(Color.White.copy(alpha = 0.10f)))
+                if (archiveRows != null) {
+                    Text("Se aplica el respaldo vigente para la fecha del sorteo.",
+                        modifier = Modifier.padding(top = 8.dp), style = webText(TwSize.xs, FontWeight.Bold, Tw.slate400))
+                }
                 if (!isCEO) {
-                    Text("Consulta tus ventas totales y excedentes en Reportes.",
+                    Text("Consulta Principal y Excedentes en Reportes.",
                         modifier = Modifier.padding(top = 8.dp), style = webText(TwSize.xs, FontWeight.Bold, Tw.slate400))
                 }
             }
@@ -342,6 +432,10 @@ fun SettlementPage() {
                     )
                 }
             }
+            if (!archiveRows.isNullOrEmpty()) ArchivedSettlementTickets(archiveRows, isCEO)
+            if (history != null && (isCEO || history.scheduledResults != null)) {
+                HistoricalResults(LocalDate.parse(businessDate), history.scheduledResults)
+            }
         }
 
         if (isExporting) {
@@ -357,6 +451,37 @@ fun SettlementPage() {
                 SettlementExportOverlay(if (isSharingImage) "Generando imagen..." else "Generando documento PDF...")
             }
         }
+    }
+}
+
+@Composable
+private fun ArchivedSettlementTickets(rows: List<BackedTicket>, isAdmin: Boolean) {
+    var expanded by remember { mutableStateOf(false) }
+    var count by remember { mutableIntStateOf(20) }
+    var selected by remember { mutableStateOf<String?>(null) }
+    val visible = remember(rows, isAdmin) {
+        if (isAdmin) rows.filter { it.sales != 0.0 || it.prize != 0.0 } else rows
+    }
+    if (visible.isEmpty()) return
+    TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "Ocultar historial de tickets" else "Consultar historial de tickets") }
+    if (!expanded) return
+    val tickets = remember(visible) { visible.sortedByDescending { it.ticket.timestamp }.groupBy { it.ticket.id } }
+    for ((id, groups) in tickets.entries.take(count)) {
+        val ticket = groups.first().ticket
+        val name = getCustomerDisplayName(ticket.customerName, ticket.sequenceNumber, id)
+        val prize = toFixed2(groups.sumOf { if (isAdmin) it.prize else it.customerPrize })
+        Column(Modifier.fillMaxWidth().clickable { selected = id }.padding(8.dp)) {
+            Text("$name · ${ticket.sellerName}", style = webText(TwSize.xs, FontWeight.Bold, Color.White))
+            if (prize > 0) Text("${if (isAdmin) "Premio respaldado" else "Premio del cliente"}: $${formatCurrency(prize)}",
+                style = webText(TwSize.xs, FontWeight.Bold, Tw.amber300))
+            if (!isAdmin && prize > 0) Text("Principal: $${formatCurrency(groups.sumOf { it.prize })} · Excedente: $${formatCurrency(groups.sumOf { it.excessPrize })}",
+                style = webText(TwSize.xs, FontWeight.Bold, Tw.slate300))
+        }
+    }
+    if (tickets.size > count) TextButton(onClick = { count += 20 }) { Text("Ver más tickets") }
+    tickets[selected]?.let { groups ->
+        TicketModal(ticket = groups.first().ticket, onClose = { selected = null },
+            drawSnapshots = rows.filter { it.ticket.id == selected }.map { it.draw }, useStoredPrizes = true)
     }
 }
 

@@ -36,13 +36,14 @@ import com.byrios.balotaspa.core.rememberMinuteTick
 import com.byrios.balotaspa.ui.Brand
 import com.byrios.balotaspa.ui.LIcon
 import com.byrios.balotaspa.ui.LocalStore
+import com.byrios.balotaspa.ui.LocalBacking
+import com.byrios.balotaspa.ui.BackingPending
 import com.byrios.balotaspa.ui.SelectOption
 import com.byrios.balotaspa.ui.Tracking
 import com.byrios.balotaspa.ui.Tw
 import com.byrios.balotaspa.ui.TwSize
 import com.byrios.balotaspa.ui.WebPullToRefresh
 import com.byrios.balotaspa.ui.WebSelect
-import com.byrios.balotaspa.ui.pages.reports.reportPieces
 import com.byrios.balotaspa.ui.pages.stats.STATS_SCOPE_GLOBAL
 import com.byrios.balotaspa.ui.pages.stats.STATS_SCOPE_MINE
 import com.byrios.balotaspa.ui.pages.stats.StatsDrawCard
@@ -52,28 +53,23 @@ import com.byrios.balotaspa.ui.pages.stats.statsScopeOptions
 import com.byrios.balotaspa.ui.webText
 import com.composables.icons.lucide.R as LR
 
-/**
- * Port of StatsDashboard.tsx (Reportes), solo chances. El Admin elige de quién son las ventas (todos, las suyas o un
- * usuario) y abre en el global; cada tarjeta filtra entre total, sin excedentes y excedentes.
- */
 @Composable
 fun StatsPage() {
     val store = LocalStore.current
-    val allTickets = store.tickets
+    val backing = LocalBacking.current ?: return BackingPending()
     val draws = store.draws
     val users = store.users
     val currentUser = store.currentUser ?: return
     val isCEO = currentUser.role == UserRole.CEO
-    var scopeId by rememberSaveable { mutableStateOf(if (isCEO) STATS_SCOPE_GLOBAL else STATS_SCOPE_MINE) }
+    var scopeId by rememberSaveable(currentUser.id, isCEO) { mutableStateOf(if (isCEO) STATS_SCOPE_GLOBAL else STATS_SCOPE_MINE) }
     val clockTick = rememberMinuteTick()
 
     val reportScope = remember(scopeId, currentUser, users) { resolveStatsScope(scopeId, currentUser, users) }
     val scopeOptions = remember(currentUser.id, users) { statsScopeOptions(currentUser.id, users) }
-    val tickets = remember(allTickets, reportScope) { allTickets.filter(reportScope::includes) }
 
     val nowMinutes = remember(clockTick) { getCurrentTimeMinutes() }
-    val drawStats = remember(tickets, draws, nowMinutes, reportScope.isGlobal) {
-        statsDrawsForReport(draws, tickets, nowMinutes, reportScope.isGlobal)
+    val drawStats = remember(backing, draws, nowMinutes, reportScope, currentUser.role) {
+        statsDrawsForReport(draws, backing, nowMinutes, reportScope, currentUser.role)
     }
 
     Box(Modifier.fillMaxSize().background(Brand.darkBg)) {
@@ -89,7 +85,6 @@ fun StatsPage() {
                         selectedScopeId = reportScope.id,
                         scopeOptions = scopeOptions,
                         onScopeChange = { scopeId = it },
-                        ownThreshold = currentUser.excessThreshold,
                     )
                 }
                 if (drawStats.isNotEmpty()) {
@@ -133,7 +128,6 @@ private fun StatsScopeControls(
     selectedScopeId: String,
     scopeOptions: List<SelectOption>,
     onScopeChange: (String) -> Unit,
-    ownThreshold: Double?,
 ) {
     Row(
         Modifier.fillMaxWidth().padding(bottom = 8.dp),
@@ -151,8 +145,7 @@ private fun StatsScopeControls(
             )
         } else {
             Text(
-                ownThreshold?.let { "Tu excedente: más de ${reportPieces(it)} pz por número" }
-                    ?: "Mis ventas · se usa el umbral del sorteo",
+                "Mis ventas por sorteo",
                 style = webText(TwSize.x10, FontWeight.Bold, Tw.slate400),
                 modifier = Modifier.weight(1f),
             )

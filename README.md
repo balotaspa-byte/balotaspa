@@ -31,28 +31,32 @@ There are two native profiles: Admin (stored as `CEO`) and Vendedor (stored as
 they can sell and edit/delete their own single-draw tickets while that occurrence is open.
 They can update only their own name and PIN, not their role or commission.
 Draws, results and operational prices are readable for selling and calculating
-their prizes, but only Admin can change them. Native Reportes covers chances
-only. Each draw card filters between Total, Sin excedentes and Excedentes: Admin
-opens on Sin excedentes and sellers on Total. Admin starts in the global report,
-which adds each seller's pieces per number only up to that seller's own
-threshold (or the draw default when the seller has none), so the figures show
-what the house covers; what a seller sold above their threshold is the excess.
-An individual report shows active draws with zero sales
-even before that user's first ticket; the global report lists only draws with sales.
-Expand a draw to see or share the selected view as image or PDF (and excess
-also as text). Sellers only
-count their own sales. Their individual threshold takes precedence over the
-draw default; without either, nothing is capped and there is no excess.
-The default is read with the draw, without any extra seller queries. The first
-Admin session on 0.3.1 migrates existing defaults; sales baselines remain in
-the Admin-only `drawAdminSettings` collection. The global cut stores each
-number's excess under `globalExcess`; the older `global` cut is ignored.
-Native Liquidaciones (screen, PNG and PDF) excludes excess chance sales and
-prizes for every scope. The ticket's commission rate applies only to its
-covered sales. Coverage is proportional per seller, draw and number, regardless
-of reporting cuts. The global settlement adds the individual settlements in
-cents. Sellers can still check their full sales and excess separately in
-Reportes. Tickets, customer winnings and history are not rewritten.
+their prizes, but only Admin can change them.
+
+**Configuración › Respaldos** sets how many pieces the house covers **per seller,
+number and draw date**. Admin can set one seller's amount or apply the same
+amount to everyone. This never blocks sales. The earliest tickets use the backing
+first; the ticket that crosses it is split, at its own price, payout and
+commission rate. With backing of 100 and two tickets for 60 pieces of the same
+number, Principal counts 60 from the first and 40 from the second. The remaining
+20 are the second ticket's excess. The customer's receipt and prize still cover
+all 60 pieces of that ticket.
+
+**Reportes** shows chances only. Admin sees **Principal** globally (the sum of
+each user's backing, never a shared cap) or by user. Sellers see only their own
+**Principal / Excedentes** and can share excess numbers and quantities as text.
+The number grid, its ticket detail and exports use the selected portion, not the
+gross ticket. The financial headers, business dashboard and **Liquidaciones**
+use Principal. Sellers can see the full customer prize and its split in ticket
+history; a customer receipt or QR lookup never deducts excess.
+
+Use the calendar in **Liquidaciones** for both the current draw and historical
+settlements (including advance sales). The selected date, seller and covered
+figures follow through to the PNG and PDF. Closed dates use their applicable
+backing and stored prizes. Migration prefers the former individual excess
+threshold, then the individual's per-number sale limit; a total or shared-pool
+limit is never treated as a seller's allowance. Changing backing for an open
+draw does not rewrite yesterday's tickets. Legacy archive records remain intact.
 The account profile is verified with the server at login, and role/account
 changes clear previously loaded data.
 
@@ -92,10 +96,10 @@ las reglas se prueban con `npm run test:rules`.
 In native Configuración › Sorteos, Admin can set one to five distinct Panama
 dates starting today for the same draw. The date in progress stays locked;
 later dates can be added, changed or removed.
-Sales, history, commissions, limits, results and reports stay
+Sales, history, commissions, backing, results and reports stay
 together across intervening midnights. Sales close at the configured time on
 the draw date; everything remains visible until midnight in Panama (UTC−5).
-At midnight the completed occurrence moves to Archivos, even with no Admin
+At midnight the completed occurrence becomes historical in Liquidaciones, even with no Admin
 online. The next date starts empty; without a next date sales stay closed.
 Tickets show their saved draw date (`drawDay`, displayed as `DD/MM/YYYY`) beside
 the draw name on screen, in shared images and PDFs, and in thermal and QR
@@ -105,7 +109,7 @@ An Admin can select the current draw in Resultados during advance sales, even
 before its first ticket. Numbers entered in the open form stay local; publishing
 them is enabled at the scheduled close and still requires explicit confirmation
 with Guardar. Opening the form does not close sales.
-The previous day's tickets are not deleted: Archivos
+The previous day's tickets are not deleted: Liquidaciones
 reads the `drawPeriods` interval using the same seller permissions. Devices
 must update before the Admin enables the calendar. Unscheduled legacy draws
 continue using the original business day (02:00 Panama).
@@ -117,20 +121,9 @@ reject it on the server. After the close Admin can only save prizes (when result
 are saved or removed) and commission recalculations; those writes cannot change
 the total, draw, play count or subtotal, customer, seller, time or sequence.
 
-Sale limits (native APK only; the web app does not enforce them) are measured in
-chance pieces per draw occurrence (business day for legacy draws); 0 or empty means no limit. Admin sets
-them in Configuración › Límites: "Por vendedor" is each user's default quota
-(Admin included) and "General" caps the sum of everyone's sales. A per-user
-limit in Configuración › Usuarios replaces the default (empty = use default,
-0 = unlimited). Exceeding a limit rejects the play and shows what remains;
-reducing or keeping a sale is never blocked. Per-seller limits are checked with
-the tickets already loaded in the app (no extra reads). The general limit uses
-`saleCounters/{drawId}_{businessDate}` only while it is active: each sale that
-adds pieces runs a transaction (about one extra read and one extra write) and
-needs a connection. Saving the limits rebuilds today's counters from Admin's
-loaded tickets, and resetting sales deletes them. Enforcement is client-side.
-The `saleCounters` rule is deployed; every device must run a build with sale
-limits, because older APKs do not update the shared counter.
+The former **Límites** tab and the per-user limit/excess fields are no longer
+sale controls. In Respaldos an explicit zero covers no pieces, not an unlimited
+amount. Closing-time, date-transfer and role checks still apply to every sale.
 
 Configure the administrator's PIN before using actions that require it.
 Changes to Firestore rules are backend permission updates, not website

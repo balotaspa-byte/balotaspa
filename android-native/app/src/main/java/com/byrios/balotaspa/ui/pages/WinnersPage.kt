@@ -48,10 +48,12 @@ import com.byrios.balotaspa.core.getTicketSubtotalForDraw
 import com.byrios.balotaspa.core.getWinningEntriesForDraw
 import com.byrios.balotaspa.core.hasCompleteDrawResults
 import com.byrios.balotaspa.core.normalizeTicketDrawEntries
+import com.byrios.balotaspa.core.principalTotals
 import com.byrios.balotaspa.core.sortDrawsByTime
 import com.byrios.balotaspa.ui.Brand
 import com.byrios.balotaspa.ui.LIcon
 import com.byrios.balotaspa.ui.LocalStore
+import com.byrios.balotaspa.ui.LocalBacking
 import com.byrios.balotaspa.ui.Tracking
 import com.byrios.balotaspa.ui.Tw
 import com.byrios.balotaspa.ui.WebClickable
@@ -65,7 +67,6 @@ private class WinnersDrawGroup(
     val draw: Draw,
     val drawName: String,
     val tickets: List<Ticket>,
-    val totalDrawPrizes: Double,
 )
 
 @Composable
@@ -74,6 +75,7 @@ fun WinnersPage() {
     val tickets = store.tickets
     val draws = store.draws
     val settings = store.settings
+    val backing = LocalBacking.current
 
     var searchTerm by remember { mutableStateOf("") }
     var selectedTicket by remember { mutableStateOf<ScannedTicket?>(null) }
@@ -89,7 +91,6 @@ fun WinnersPage() {
             }
         val names = LinkedHashMap<String, String>()
         val grouped = LinkedHashMap<String, MutableList<Ticket>>()
-        val totals = LinkedHashMap<String, Double>()
         filtered.forEach { ticket ->
             ticket.drawIds.forEachIndexed { idx, drawId ->
                 val draw = draws.find { it.id == drawId } ?: return@forEachIndexed
@@ -100,7 +101,6 @@ fun WinnersPage() {
                 if (!grouped.containsKey(drawId)) {
                     names[drawId] = name
                     grouped[drawId] = mutableListOf()
-                    totals[drawId] = 0.0
                 }
                 val matchingGroup = normalizeTicketDrawEntries(ticket).filter { it.drawId == drawId }
                 val winningEntries = getWinningEntriesForDraw(ticket, draw, settings)
@@ -113,17 +113,23 @@ fun WinnersPage() {
                     totalPrize = drawPrize,
                 )
                 grouped.getValue(drawId).add(ticketForDraw)
-                totals[drawId] = totals.getValue(drawId) + drawPrize
             }
         }
         val orderedDraws = sortDrawsByTime(grouped.keys.mapNotNull { id -> draws.find { it.id == id } })
         orderedDraws.map { draw ->
-            WinnersDrawGroup(draw, names.getValue(draw.id), grouped.getValue(draw.id), totals.getValue(draw.id))
+            WinnersDrawGroup(draw, names.getValue(draw.id), grouped.getValue(draw.id))
         }
     }
 
     val totalWinnersCount = remember(tickets) { tickets.count { (it.totalPrize ?: 0.0) > 0 } }
-    val totalPrizesAmount = remember(tickets) { tickets.sumOf { it.totalPrize ?: 0.0 } }
+    val totalPrizesAmount = remember(backing) { backing?.principalTotals()?.prizes }
+    val prizesByDraw = remember(backing, winnersByDraw) {
+        val byDraw = backing?.groupBy { it.draw.id }
+        winnersByDraw.associate { group ->
+            val visibleIds = group.tickets.mapTo(hashSetOf()) { it.id }
+            group.draw.id to byDraw?.get(group.draw.id)?.filter { it.ticket.id in visibleIds }?.principalTotals()?.prizes
+        }
+    }
 
     Box(Modifier.fillMaxSize().background(Brand.darkBg)) {
         Column(
@@ -144,8 +150,8 @@ fun WinnersPage() {
                     modifier = Modifier.weight(1f),
                 )
                 WinnersSummaryCard(
-                    label = "PREMIOS",
-                    value = "$" + formatCurrency(totalPrizesAmount),
+                    label = "PREMIOS RESPALDADOS",
+                    value = totalPrizesAmount?.let { "$${formatCurrency(it)}" } ?: "—",
                     accent = Tw.emerald400,
                     labelColor = Tw.emerald400,
                     background = Tw.emerald500.copy(alpha = 0.10f),
@@ -225,7 +231,7 @@ fun WinnersPage() {
                                 }
                                 Spacer(Modifier.width(8.dp))
                                 Text(
-                                    "$" + formatCurrency(group.totalDrawPrizes) + " EN PREMIOS",
+                                    (prizesByDraw[group.draw.id]?.let { "$${formatCurrency(it)}" } ?: "—") + " RESPALDADOS",
                                     style = webText(10.sp, FontWeight.Black, Tw.emerald400, Tracking.widest),
                                 )
                             }

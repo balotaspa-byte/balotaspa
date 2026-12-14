@@ -3,227 +3,101 @@ package com.byrios.balotaspa.ui.pages.stats
 import com.byrios.balotaspa.core.AppSettings
 import com.byrios.balotaspa.core.AppUser
 import com.byrios.balotaspa.core.Draw
-import com.byrios.balotaspa.core.DrawEntryGroup
 import com.byrios.balotaspa.core.Entry
 import com.byrios.balotaspa.core.GameType
 import com.byrios.balotaspa.core.Ticket
 import com.byrios.balotaspa.core.UserRole
-import com.byrios.balotaspa.core.drawFromMap
+import com.byrios.balotaspa.core.allocateBacking
+import com.byrios.balotaspa.core.formatExcessText
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class StatsCalcTest {
-    private val settings = AppSettings()
-    private val draw = Draw(id = "d1", results = listOf("12", "34", "56"))
-
-    private fun chance(number: String, pieces: Double) = Entry(number, pieces, pieces, GameType.CHANCE)
-
-    private fun ticket(id: String, vararg entries: Entry) = Ticket(
-        id = id,
-        drawIds = listOf("d1"),
-        drawEntries = listOf(DrawEntryGroup("d1", "D1", entries.toList(), entries.sumOf { it.amount })),
-        total = entries.sumOf { it.amount },
-    )
-
-    private fun seller(id: String, threshold: Double?) =
-        AppUser(id = id, name = id, username = id, role = UserRole.VENDEDOR, excessThreshold = threshold)
-
-    private fun sale(userId: String?, vararg entries: Entry) = ticket("t-$userId", *entries).copy(userId = userId)
-
-    private val admin = AppUser(id = "admin", name = "Admin", username = "admin", role = UserRole.CEO)
-
-    private fun globalScope(vararg sellers: AppUser) = resolveStatsScope(STATS_SCOPE_GLOBAL, admin, sellers.toList())
+    private val admin = AppUser("admin", "Admin", "admin", role = UserRole.CEO)
+    private val ana = AppUser("ana", "Ana", "ana", role = UserRole.VENDEDOR, excessThreshold = 100.0)
+    private val luis = ana.copy(id = "luis", excessThreshold = 200.0)
+    private val users = listOf(ana, luis, admin)
+    private val draw = Draw("d", results = listOf("34", "25", "56"),
+        excessBaseline = mapOf("globalExcess" to mapOf("25" to 10.0)))
+    private fun chance(pieces: Double, number: String = "25") = Entry(number, pieces, pieces, GameType.CHANCE)
+    private fun ticket(id: String, user: AppUser, vararg entries: Entry) =
+        Ticket(id, userId = user.id, drawIds = listOf(draw.id), drawDay = 20_000, entries = entries.toList(),
+            total = entries.sumOf { it.amount })
 
     @Test
-    fun activeDrawWithNoSalesInTheSelectedScopeCanBeDisplayed() {
-        val openDraw = Draw(id = "d1", isActive = true)
-        val seller = AppUser(id = "ana", name = "Ana", username = "ana", role = UserRole.VENDEDOR)
-        val mine = resolveStatsScope(STATS_SCOPE_MINE, seller, emptyList())
-        val otherSale = ticket("other-sale", chance("07", 3.0)).copy(userId = "luis")
-        val mineOnly = listOf(otherSale).filter(mine::includes)
-        val report = statsDrawsForReport(listOf(openDraw), mineOnly, 600, mine.isGlobal)
-        assertEquals(listOf(StatsActiveDraw(openDraw, emptyList())), report)
-        assertEquals(0.0, statsComputeDrawData(openDraw, report.single().tickets, settings).totalSoldMoney, 0.0)
-        assertTrue(statsDrawsForReport(listOf(openDraw), emptyList(), 600, isGlobal = true).isEmpty())
+    fun globalAddsBackedPiecesPerUserAndAnIndividualGridOpensOnlyItsShareOfTheOriginalTicket() {
+        val first = ticket("z", ana, chance(80.0)).copy(timestamp = 10)
+        val crossing = ticket("a", ana, chance(15.0), chance(10.0, "0025"), chance(4.0, "00")).copy(timestamp = 11)
+        val other = ticket("b", luis, chance(150.0))
+        val rows = allocateBacking(listOf(crossing, other, first), listOf(draw), users, AppSettings())
+        val global = statsReport(rows, StatsFilter.PRINCIPAL)
+        assertEquals(mapOf("25" to 250.0, "00" to 4.0), global.grid)
+        assertEquals(254.0, global.money, 0.0)
+        assertEquals(2000.0, global.prizes, 0.0)
+        assertEquals(listOf(StatsFilter.PRINCIPAL), reportFilters(admin.role))
+        assertEquals(listOf(StatsFilter.PRINCIPAL, StatsFilter.EXCESS), reportFilters(ana.role))
 
-        val ownSale = ticket("own-sale", chance("08", 2.0)).copy(userId = seller.id)
-        val withSales = listOf(otherSale, ownSale).filter(mine::includes)
-        assertEquals(listOf(ownSale), statsDrawsForReport(listOf(openDraw), withSales, 600, mine.isGlobal).single().tickets)
-    }
-
-    @Test
-    fun sellersGetOnlyTheirOwnExcessEvenWithoutAPersonalThreshold() {
-        val sharedDraw = drawFromMap("d1", mapOf("reportExcessThreshold" to 10L))!!
-        val ana = AppUser(id = "a", name = "Ana", username = "ana", role = UserRole.VENDEDOR)
-        val luis = ana.copy(id = "b", name = "Luis", username = "luis", excessThreshold = 4.0)
-        val tickets = listOf(
-            ticket("one", chance("07", 13.0), chance("15", 10.0)).copy(userId = ana.id),
-            ticket("two", chance("07", 9.0), chance("31", 1.0)).copy(userId = luis.id),
-        )
-        fun excess(user: AppUser, requestedScope: String): Map<String, Double> {
-            val scope = resolveStatsScope(requestedScope, user, listOf(ana, luis))
-            val report = statsComputeReport(sharedDraw, tickets.filter(scope::includes), settings, scope)
-            return scope.reportedExcess(sharedDraw, report)
+        fun report(user: AppUser, requested: String, filter: StatsFilter): StatsReport {
+            val scope = resolveStatsScope(requested, user, users)
+            return statsReport(statsDrawsForReport(listOf(draw), rows, 600, scope, user.role).single().tickets, filter)
         }
-        assertEquals(mapOf("07" to 3.0), excess(ana, STATS_SCOPE_GLOBAL))
-        assertEquals(mapOf("07" to 5.0), excess(luis, "user:a"))
+        val adminIndividual = report(admin, "user:ana", StatsFilter.PRINCIPAL)
+        val mine = report(ana, STATS_SCOPE_GLOBAL, StatsFilter.PRINCIPAL)
+        assertEquals(adminIndividual, mine)
+        assertEquals(listOf(80.0, 20.0), mine.details.getValue("25").map { it.totalPieces })
+        val excess = report(ana, "user:luis", StatsFilter.EXCESS)
+        assertEquals("Sorteo\n25-5", formatExcessText("Sorteo", "", excess.rows))
+        val detail = excess.details.getValue("25").single()
+        assertEquals(5.0, detail.totalAmount, 0.0)
+        assertSame(crossing, detail.ticket)
+        assertEquals(29.0, detail.ticket.total, 0.0)
+        assertTrue(report(luis, STATS_SCOPE_GLOBAL, StatsFilter.EXCESS).grid.isEmpty())
     }
 
     @Test
-    fun withoutExcessSalesAndPrizesDropInProportion() {
-        val gross = statsComputeDrawData(draw, listOf(ticket("t1", chance("34", 20.0), chance("70", 30.0))), settings)
-        assertEquals(50.0, gross.totalSoldMoney, 1e-9)
-        assertEquals(160.0, gross.totalPrizes, 1e-9)
-
-        val net = statsWithoutExcess(gross, 10.0, hasResults = true)
-        assertEquals(mapOf("34" to 10.0, "70" to 10.0), net.salesByNumber)
-        assertEquals(listOf("34", "70"), net.chanceRows.map { it.number })
-        assertEquals(20.0, net.totalFractions, 1e-9)
-        assertEquals(20.0, net.totalSoldMoney, 1e-9)
-        assertEquals(80.0, net.totalPrizes, 1e-9)
+    fun tiesUseSequenceThenIdAndKeepEntryOrderWithAnIndependentBalanceForTheNextOccurrence() {
+        val seller = ana.copy(excessThreshold = 1.125)
+        val a = ticket("a", seller, chance(0.75)).copy(sequenceNumber = 1)
+        val b = ticket("b", seller, chance(0.25), chance(0.25)).copy(sequenceNumber = 1)
+        val earlierId = ticket("0", seller, chance(0.5)).copy(sequenceNumber = 2)
+        val next = earlierId.copy(id = "next", drawDay = 20_001)
+        val input = listOf(earlierId, next, b, a)
+        fun allocate(input: List<Ticket>) = allocateBacking(input, listOf(draw), listOf(seller), AppSettings())
+        val rows = allocate(input)
+        assertEquals(rows, allocate(input.reversed()))
+        assertEquals(listOf(0.25, 0.125), rows.single { it.ticket.id == "b" }.plays.map { it.pieces })
+        assertEquals(0.5, rows.single { it.ticket.id == "0" }.plays.single().excessPieces, 0.0)
+        assertEquals(0.5, rows.single { it.ticket.id == "next" }.plays.single().pieces, 0.0)
+        val firstDay = rows.filter { it.day == 20_000L }
+        assertEquals(mapOf("25" to 1.125), statsReport(firstDay, StatsFilter.PRINCIPAL).grid)
+        assertEquals(mapOf("25" to 0.625), statsReport(firstDay, StatsFilter.EXCESS).grid)
     }
 
     @Test
-    fun withoutExcessCanTurnAProfitableDrawIntoALoss() {
-        val gross = statsComputeDrawData(draw, listOf(ticket("t1", chance("34", 2.0), chance("70", 30.0))), settings)
-        assertFalse(gross.isLoss)
-        assertTrue(gross.isWinnerDraw)
-
-        val net = statsWithoutExcess(gross, 10.0, hasResults = true)
-        assertEquals(12.0, net.totalSoldMoney, 1e-9)
-        assertEquals(16.0, net.totalPrizes, 1e-9)
-        assertTrue(net.isLoss)
-        assertFalse(net.isWinnerDraw)
-    }
-
-    @Test
-    fun palesAreIgnoredAndNoThresholdChangesNothing() {
+    fun reportsIgnoreLegacyGamesAndKeepAnActiveIndividualDrawEvenWithoutSales() {
+        val open = Draw("d", isActive = true)
         val pale = Entry("3412", 2.0, 1.0, GameType.PALE)
-        val gross = statsComputeDrawData(draw, listOf(ticket("t1", chance("70", 30.0), pale)), settings)
-        assertEquals(mapOf("70" to 30.0), gross.salesByNumber)
-        assertEquals(30.0, gross.totalSoldMoney, 1e-9)
-        assertSame(gross, statsWithoutExcess(gross, null, hasResults = true))
-        assertEquals(10.0, statsWithoutExcess(gross, 10.0, hasResults = true).totalSoldMoney, 1e-9)
-
-        val closed = Draw(id = "d1", isActive = false)
-        assertTrue(statsDrawsForReport(listOf(closed), listOf(ticket("t2", pale)), 600, isGlobal = true).isEmpty())
+        val bills = Entry("0034", 3.0, 1.0, GameType.BILLETE)
+        val rows = allocateBacking(listOf(ticket("old", luis, pale, bills)), listOf(open), users, AppSettings())
+        assertTrue(statsReport(rows, StatsFilter.PRINCIPAL).details.isEmpty())
+        val mine = resolveStatsScope(STATS_SCOPE_MINE, ana, users)
+        assertEquals(listOf(StatsActiveDraw(open, emptyList())), statsDrawsForReport(listOf(open), rows, 600, mine, ana.role))
+        val all = resolveStatsScope(STATS_SCOPE_GLOBAL, admin, users)
+        assertTrue(statsDrawsForReport(listOf(open), rows, 600, all, admin.role).isEmpty())
     }
 
     @Test
-    fun drawsWithoutResultsHaveNoPrizesToScale() {
-        val open = Draw(id = "d1")
-        val gross = statsComputeDrawData(open, listOf(ticket("t1", chance("70", 30.0))), settings)
-        assertTrue(gross.chancePrizeByNumber.isEmpty())
-
-        val net = statsWithoutExcess(gross, 10.0, hasResults = false)
-        assertEquals(10.0, net.totalSoldMoney, 1e-9)
-        assertEquals(0.0, net.totalPrizes, 1e-9)
-        assertFalse(net.isWinnerDraw)
-    }
-
-    @Test
-    fun globalReportCountsEachSellerOnlyUpToTheirOwnThreshold() {
-        val sharedDraw = Draw(id = "d1", excessThreshold = 120.0)
-        val ana = seller("ana", 100.0)
-        val luis = seller("luis", 200.0)
-        val eva = seller("eva", null)
-        val tickets = listOf(
-            sale(ana.id, chance("25", 105.0), chance("40", 30.0)),
-            sale(luis.id, chance("25", 150.0)),
-            sale(eva.id, chance("25", 130.0)),
-        )
-        val report = statsComputeReport(sharedDraw, tickets, settings, globalScope(ana, luis, eva))
-
-        assertEquals(mapOf("25" to 385.0, "40" to 30.0), report.total.salesByNumber)
-        assertEquals(mapOf("25" to 370.0, "40" to 30.0), report.net.salesByNumber)
-        assertEquals(mapOf("25" to 15.0), report.excess)
-        assertEquals(415.0, report.total.totalSoldMoney, 1e-9)
-        assertEquals(400.0, report.net.totalSoldMoney, 1e-9)
-        assertEquals(400.0, report.net.totalFractions, 1e-9)
-        report.total.salesByNumber.forEach { (number, pieces) ->
-            assertEquals(pieces, (report.net.salesByNumber[number] ?: 0.0) + (report.excess[number] ?: 0.0), 1e-9)
-        }
-    }
-
-    @Test
-    fun usersWithoutAnyThresholdAreNotCapped() {
-        val ana = seller("ana", 100.0)
-        val luis = seller("luis", null)
-        val tickets = listOf(sale(ana.id, chance("25", 105.0)), sale(luis.id, chance("25", 300.0)))
-        val noDrawThreshold = Draw(id = "d1")
-
-        val mixed = globalScope(ana, luis)
-        val report = statsComputeReport(noDrawThreshold, tickets, settings, mixed)
-        assertTrue(mixed.hasThreshold(noDrawThreshold))
-        assertEquals(mapOf("25" to 400.0), report.net.salesByNumber)
-        assertEquals(mapOf("25" to 5.0), report.excess)
-
-        val nobody = globalScope(seller("ana", null), seller("luis", null))
-        val untouched = statsComputeReport(noDrawThreshold, tickets, settings, nobody)
-        assertFalse(nobody.hasThreshold(noDrawThreshold))
-        assertEquals(untouched.total, untouched.net)
-        assertTrue(untouched.excess.isEmpty())
-    }
-
-    @Test
-    fun salesFromUnknownSellersUseTheDrawThreshold() {
-        val sharedDraw = Draw(id = "d1", excessThreshold = 50.0)
-        val tickets = listOf(sale("ghost", chance("25", 70.0)), sale(null, chance("25", 60.0)))
-        val report = statsComputeReport(sharedDraw, tickets, settings, globalScope(seller("ana", 10.0)))
-
-        assertEquals(mapOf("25" to 100.0), report.net.salesByNumber)
-        assertEquals(mapOf("25" to 30.0), report.excess)
-    }
-
-    @Test
-    fun globalMoneyAndPrizesAreScaledSellerBySeller() {
-        val ana = seller("ana", 10.0)
-        val luis = seller("luis", 30.0)
-        val tickets = listOf(sale(ana.id, chance("34", 20.0)), sale(luis.id, chance("34", 20.0)))
-        val report = statsComputeReport(draw, tickets, settings, globalScope(ana, luis))
-
-        assertEquals(40.0, report.total.totalSoldMoney, 1e-9)
-        assertEquals(320.0, report.total.totalPrizes, 1e-9)
-        assertEquals(30.0, report.net.totalSoldMoney, 1e-9)
-        assertEquals(240.0, report.net.totalPrizes, 1e-9)
-    }
-
-    @Test
-    fun globalCutDiscountsTheExcessAlreadyReported() {
-        val ana = seller("ana", null)
-        val scope = globalScope(ana)
-        val tickets = listOf(sale(ana.id, chance("25", 115.0)))
-        val cutDraw = Draw(
-            id = "d1",
-            excessThreshold = 100.0,
-            excessBaseline = mapOf(STATS_GLOBAL_BASELINE_KEY to mapOf("25" to 10.0)),
-        )
-        val report = statsComputeReport(cutDraw, tickets, settings, scope)
-
-        assertEquals(mapOf("25" to 15.0), report.excess)
-        assertEquals(mapOf("25" to 5.0), scope.reportedExcess(cutDraw, report))
-        assertEquals(report.excess, scope.baselineCounts(report))
-
-        // El corte global anterior guardaba ventas, no excedente: ya no se usa.
-        val legacyCut = cutDraw.copy(excessBaseline = mapOf("global" to mapOf("25" to 110.0)))
-        assertEquals(report.excess, scope.reportedExcess(legacyCut, report))
-    }
-
-    @Test
-    fun adminOwnSalesCutStillCountsPieces() {
-        val scope = resolveStatsScope(STATS_SCOPE_MINE, admin, emptyList())
-        val cutDraw = Draw(
-            id = "d1",
-            excessThreshold = 100.0,
-            excessBaseline = mapOf("local" to mapOf("25" to 110.0)),
-        )
-        val report = statsComputeReport(cutDraw, listOf(sale(admin.id, chance("25", 115.0))), settings, scope)
-
-        assertEquals(mapOf("25" to 15.0), report.excess)
-        assertEquals(mapOf("25" to 5.0), scope.reportedExcess(cutDraw, report))
-        assertEquals(mapOf("25" to 115.0), scope.baselineCounts(report))
+    fun fullyExcessDrawRemainsAvailableOnlyInTheSellersReport() {
+        val closed = draw.copy(isActive = false, excessThreshold = 0.0)
+        val seller = ana.copy(excessThreshold = null)
+        val rows = allocateBacking(listOf(ticket("old", seller, chance(5.0))), listOf(closed), listOf(seller), AppSettings())
+        val global = resolveStatsScope(STATS_SCOPE_GLOBAL, admin, listOf(seller))
+        val local = resolveStatsScope(STATS_SCOPE_MINE, seller, emptyList())
+        assertTrue(statsDrawsForReport(listOf(closed), rows, 600, global, admin.role).isEmpty())
+        val mine = statsDrawsForReport(listOf(closed), rows, 600, local, seller.role).single()
+        assertTrue(statsReport(mine.tickets, StatsFilter.PRINCIPAL).rows.isEmpty())
+        assertEquals(mapOf("25" to 5.0), statsReport(mine.tickets, StatsFilter.EXCESS).grid)
     }
 }

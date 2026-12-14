@@ -29,8 +29,8 @@ android {
         applicationId = "com.byrios.balotaspa"
         minSdk = 26
         targetSdk = 36
-        versionCode = 9
-        versionName = "0.4.4"
+        versionCode = 10
+        versionName = "0.4.5"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "ADMIN_LOGIN_EMAIL", "\"$adminLoginEmail\"")
         buildConfigField("String", "UPDATE_MANIFEST_URL", "\"https://balotaspa-5061a.web.app/android/version.json\"")

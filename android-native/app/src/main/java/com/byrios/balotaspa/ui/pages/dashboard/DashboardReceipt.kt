@@ -22,15 +22,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.byrios.balotaspa.core.AppSettings
 import com.byrios.balotaspa.core.AppUser
-import com.byrios.balotaspa.core.Draw
-import com.byrios.balotaspa.core.Ticket
-import com.byrios.balotaspa.core.calculateTicketPayoutForDraw
-import com.byrios.balotaspa.core.calculateTicketSalesForDraw
+import com.byrios.balotaspa.core.BackedTicket
+import com.byrios.balotaspa.core.principalTotals
 import com.byrios.balotaspa.core.formatAMPM
 import com.byrios.balotaspa.core.formatCurrency
-import com.byrios.balotaspa.core.hasCompleteDrawResults
 import com.byrios.balotaspa.ui.Tracking
 import com.byrios.balotaspa.ui.Tw
 import com.byrios.balotaspa.ui.TwSize
@@ -53,66 +49,30 @@ internal data class DashboardData(
 internal fun dashboardMoney(value: Double): String =
     "${if (value < 0) "\u2212" else ""}$${formatCurrency(kotlin.math.abs(value))}"
 
-/** Port of useDashboardData in DashboardPage.tsx. */
 internal fun dashboardComputeData(
-    tickets: List<Ticket>,
+    backing: List<BackedTicket>,
     users: List<AppUser>,
-    draws: List<Draw>,
-    settings: AppSettings,
     scopeUserId: String?,
 ): DashboardData {
-    val bySeller = LinkedHashMap<String, DashboardRow>()
-    val byDraw = LinkedHashMap<String, DashboardRow>()
-    var sales = 0.0
-    var prizes = 0.0
-    var commission = 0.0
-    var ticketCount = 0
-
-    tickets.forEach { ticket ->
-        if (scopeUserId != null && ticket.userId != scopeUserId) return@forEach
-        val sellerId = ticket.userId?.takeIf { it.isNotEmpty() } ?: ticket.sellerId?.takeIf { it.isNotEmpty() } ?: "unknown"
-        val sellerName = users.firstOrNull { it.id == ticket.userId }?.name?.takeIf { it.isNotEmpty() }
-            ?: ticket.sellerName.takeIf { it.isNotEmpty() }
-            ?: "Usuario"
-        val rate = ticket.commissionRateApplied
-            ?: users.firstOrNull { it.sellerId == ticket.sellerId }?.commission
-            ?: settings.commissionRate
-        var ticketSales = 0.0
-
-        draws.filter { it.id in ticket.drawIds }.forEach { draw ->
-            val drawSales = calculateTicketSalesForDraw(ticket, draw.id)
-            if (drawSales <= 0) return@forEach
-            val drawPrizes = if (hasCompleteDrawResults(draw)) calculateTicketPayoutForDraw(ticket, draw, settings) else 0.0
-            val drawCommission = drawSales * rate
-            val drawUtility = drawSales - drawPrizes - drawCommission
-
-            val seller = bySeller[sellerId] ?: DashboardRow(sellerId, sellerName, 0.0, 0.0)
-            bySeller[sellerId] = seller.copy(sales = seller.sales + drawSales, utility = seller.utility + drawUtility)
-
-            val drawRow = byDraw[draw.id] ?: DashboardRow(
-                draw.id,
-                "${draw.name}${if (draw.drawTime.isNotEmpty()) " ${formatAMPM(draw.drawTime)}" else ""}",
-                0.0,
-                0.0,
-            )
-            byDraw[draw.id] = drawRow.copy(sales = drawRow.sales + drawSales, utility = drawRow.utility + drawUtility)
-
-            sales += drawSales
-            prizes += drawPrizes
-            commission += drawCommission
-            ticketSales += drawSales
-        }
-        if (ticketSales > 0) ticketCount += 1
+    val rows = backing.filter { scopeUserId == null || scopeUserId == it.ticket.userId }
+    val totals = rows.principalTotals()
+    val sellers = rows.groupBy { it.ticket.userId }.map { (id, items) ->
+        val name = users.firstOrNull { it.id == id }?.name ?: items.first().ticket.sellerName.ifBlank { "Usuario" }
+        val subtotal = items.principalTotals()
+        DashboardRow(id.orEmpty(), name, subtotal.sales, subtotal.utility)
     }
-
+    val draws = rows.groupBy { it.draw }.map { (draw, items) ->
+        val subtotal = items.principalTotals()
+        DashboardRow(draw.id, "${draw.name} ${formatAMPM(draw.drawTime)}".trim(), subtotal.sales, subtotal.utility)
+    }
     return DashboardData(
-        sales = sales,
-        prizes = prizes,
-        commission = commission,
-        utility = sales - prizes - commission,
-        ticketCount = ticketCount,
-        sellers = bySeller.values.sortedByDescending { it.sales },
-        draws = byDraw.values.sortedByDescending { it.sales },
+        sales = totals.sales,
+        prizes = totals.prizes,
+        commission = totals.commission,
+        utility = totals.utility,
+        ticketCount = rows.filter { it.sales > 0 }.distinctBy { it.ticket.id }.size,
+        sellers = sellers.filter { it.sales > 0 }.sortedByDescending { it.sales },
+        draws = draws.filter { it.sales > 0 }.sortedByDescending { it.sales },
     )
 }
 
