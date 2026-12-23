@@ -1325,6 +1325,66 @@ class AppStore(context: Context) {
     // Ticket actions
     // ---------------------------------------------------------------------
 
+    private suspend fun validateUserSaleLimit(
+        ticket: Ticket,
+        owner: AppUser,
+        previous: Ticket?,
+        excludedTicketId: String? = null,
+    ) {
+        val limit = owner.saleLimits?.perNumber ?: 0.0
+        if (!limit.isFinite() || limit < 0) {
+            throw StoreException("El límite por número de ${owner.name} no es válido. Corrige el perfil antes de vender.")
+        }
+        if (limit == 0.0) return
+
+        val window = ticketWindow
+            ?: throw StoreException("No se pudo determinar la fecha del sorteo para validar el límite.")
+        if (window.include(ticket) == null) {
+            throw StoreException("Cambió la fecha del sorteo. Revisa la jugada antes de confirmar.")
+        }
+        val existingTickets = try {
+            db.collection("tickets")
+                .whereEqualTo("userId", owner.id)
+                .whereGreaterThanOrEqualTo("timestamp", window.start)
+                .whereLessThan("timestamp", window.end)
+                .orderBy("timestamp", Query.Direction.DESCENDING)
+                .get(Source.SERVER).await().documents.mapNotNull { document ->
+                    document.data?.let { ticketFromMap(document.id, it) }?.let(window::include)
+                }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            Log.e(TAG, "No se pudo consultar las ventas para validar el límite de ${owner.id}", error)
+            throw StoreException("No se pudo verificar el límite de venta de ${owner.name}. Revisa la conexión e intenta de nuevo.", error)
+        }
+
+        val businessDate = ticket.reportingDate()
+        for (group in normalizeTicketDrawEntries(ticket)) {
+            val alreadySold = saleUsageFromTickets(
+                existingTickets,
+                group.drawId,
+                businessDate,
+                owner.id,
+                excludedTicketId,
+            )
+            val previouslySold = previous
+                ?.takeIf { it.reportingDate() == businessDate }
+                ?.let { ticketSaleUsage(it, group.drawId) }
+                ?: SaleUsage()
+            val validation = evaluateSaleLimits(
+                proposed = saleUsageOf(group.entries),
+                previous = previouslySold,
+                sellerUsed = alreadySold,
+                sellerLimits = SaleLimits(perNumber = limit),
+                sharedUsed = SaleUsage(),
+                sharedLimits = SaleLimits(),
+            )
+            if (!validation.success) {
+                throw StoreException(validation.message ?: "La venta supera el límite por número de ${owner.name}.")
+            }
+        }
+    }
+
     /** Port of useStore.addTicket; returns the saved ticket (timestamp, totals, commission, sellerId...). */
     suspend fun addTicket(ticket: Ticket): Ticket {
         val user = requireActiveUser()
@@ -1338,6 +1398,7 @@ class AppStore(context: Context) {
             throw StoreException("Cambió la fecha del sorteo. Revisa la jugada antes de confirmar.")
         }
         val finalTicket = prepareNewTicket(ticket.copy(commissionRateApplied = user.commission, drawDay = day), user, user.id, now)
+        validateUserSaleLimit(finalTicket, user, previous = null)
         writeSaleTicket(finalTicket.id, finalTicket, SALE_FAILED_MESSAGE)
         if (currentUser?.id == user.id && ticketWindow?.include(finalTicket) != null) {
             tickets = (listOf(finalTicket) + tickets.filterNot { it.id == finalTicket.id }).sortedByDescending { it.timestamp }
@@ -1360,6 +1421,9 @@ class AppStore(context: Context) {
         requireOpenSaleDraws((existing.drawIds + requested).distinct(), draws)
         val fallbackRate = currentUser?.commission ?: settings.commissionRate
         val finalTicket = prepareUpdatedTicket(existing, merged, requested, draws.associateBy { it.id }, settings, fallbackRate)
+        val owner = if (finalTicket.userId == user.id) user else users.firstOrNull { it.id == finalTicket.userId }
+            ?: throw StoreException("No se pudo verificar el perfil del vendedor para validar su límite.")
+        validateUserSaleLimit(finalTicket, owner, previous = existing, excludedTicketId = id)
         writeSaleTicket(id, finalTicket, "No se pudo actualizar el ticket. Por favor, intente de nuevo.")
         tickets = tickets.map { if (it.id == id) finalTicket else it }
         this.editingDrawIds = null
@@ -1585,6 +1649,7 @@ class AppStore(context: Context) {
                 commission = commissionPercent.toInt() / 100.0,
                 sellerId = generateSellerId(),
                 pin = pin,
+                saleLimits = UserSaleLimits(perNumber = 0.0),
                 backing = UserBacking(panamaDay(), null),
             )
             val data = nonNullValues(newUser.toFirestore()) + ("createdAt" to Timestamp.now())
@@ -1634,12 +1699,18 @@ class AppStore(context: Context) {
         if (actor.role != UserRole.CEO && (id != actor.id || changes.keys.any { it !in setOf("name", "pin") })) {
             throw StoreException("Solo puedes modificar tu nombre y PIN.")
         }
-        if (changes.keys.any { it !in setOf("name", "pin", "commission", "role", "status") }) {
+        if (changes.keys.any { it !in setOf("name", "pin", "commission", "role", "status", "saleLimits") }) {
             throw StoreException("No puedes cambiar ese campo desde el perfil.")
         }
         val commission = (changes["commission"] as? Number)?.toDouble()
         if (commission != null && (!commission.isFinite() || commission < 0 || commission > 1)) {
             throw StoreException("La comisión debe ser un porcentaje entre 0 y 100.")
+        }
+        val saleLimits = changes["saleLimits"] as? UserSaleLimits
+        if ("saleLimits" in changes && (saleLimits == null ||
+                saleLimits.perNumber?.let { !it.isFinite() || it < 0 } == true)
+        ) {
+            throw StoreException("El límite por número debe ser un valor válido mayor o igual que cero.")
         }
         guarded("No se pudieron guardar los cambios.") {
             db.collection("users").document(id).update(firestoreChanges(changes)).await()

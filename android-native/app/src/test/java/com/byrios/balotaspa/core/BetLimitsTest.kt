@@ -174,6 +174,25 @@ class BetLimitsTest {
     }
 
     @Test
+    fun individualPerNumberCapOnlyCountsThatUsersSalesAndAppliesSeparatelyToEachNumber() {
+        val tickets = listOf(
+            chanceTicket("own", "seller-a", chance("07", 4.0)),
+            chanceTicket("other-user", "seller-b", chance("07", 20.0)),
+        )
+        val used = saleUsageFromTickets(tickets, "d1", "2026-03-05", "seller-a")
+        val cap = sellerSaleLimits(SaleLimitSettings(), UserSaleLimits(perNumber = 5.0))
+
+        assertTrue(evaluateSaleLimits(usage("07" to 1.0, "08" to 5.0), SaleUsage(), used, cap, SaleUsage(), SaleLimits()).success)
+        assertEquals(
+            "Al número 07 solo le queda 1 pieza disponible (límite por vendedor: 5 piezas).",
+            evaluateSaleLimits(usage("07" to 2.0), SaleUsage(), used, cap, SaleUsage(), SaleLimits()).message,
+        )
+
+        val unlimited = sellerSaleLimits(SaleLimitSettings(), UserSaleLimits(perNumber = 0.0))
+        assertTrue(evaluateSaleLimits(usage("07" to 100.0), SaleUsage(), used, unlimited, SaleUsage(), SaleLimits()).success)
+    }
+
+    @Test
     fun saleUsageCountsChanceTicketsOfTheBusinessDay() {
         val tickets = listOf(
             chanceTicket("a1", "a", chance("07", 2.0), chance("08", 1.0), Entry("1234", 1.0, 1.0, GameType.BILLETE)),

@@ -218,7 +218,7 @@ data class AppUser(
     val pin: String? = null,
     /** Epoch milliseconds. */
     val createdAt: Long? = null,
-    /** Legacy profile fields: retained for coverage migration and pre-migration dates, not sale validation. */
+    /** Per-user chance cap; a positive perNumber value is enforced and 0 means unrestricted. */
     val saleLimits: UserSaleLimits? = null,
     val excessThreshold: Double? = null,
     /** Backend-only fields; never include these in client writes. Epoch seconds, like Firebase auth_time. */

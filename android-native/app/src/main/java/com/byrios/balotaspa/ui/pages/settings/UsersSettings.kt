@@ -37,6 +37,7 @@ import com.byrios.balotaspa.core.PASSWORD_SERVICE_SETUP
 import com.byrios.balotaspa.core.StoreException
 import com.byrios.balotaspa.core.TEMPORARY_PASSWORD
 import com.byrios.balotaspa.core.UserRole
+import com.byrios.balotaspa.core.UserSaleLimits
 import com.byrios.balotaspa.ui.LIcon
 import com.byrios.balotaspa.ui.LocalStore
 import com.byrios.balotaspa.ui.PinValidationModal
@@ -85,6 +86,9 @@ private data class UsersEditState(
     val commission: Double,
     val role: UserRole,
     val status: String,
+    val saleLimitEnabled: Boolean = false,
+    val saleLimitPerNumber: String = "",
+    val saleLimitTotal: Double? = null,
 )
 
 /** Port of UsersSettingsSection.tsx. */
@@ -110,6 +114,16 @@ internal fun SettingsUsersSection() {
 
     fun handleUpdateUser(user: UsersEditState) {
         if (editingUser == null) return
+        val saleLimitPerNumber = if (user.saleLimitEnabled) {
+            user.saleLimitPerNumber.replace(',', '.').toDoubleOrNull()
+                ?.takeIf { it.isFinite() && it > 0 }
+                ?: run {
+                    updateError = "El límite por número debe ser mayor que cero."
+                    return
+                }
+        } else {
+            0.0
+        }
         savingUserId = user.id
         updateError = null
         scope.launch {
@@ -122,6 +136,7 @@ internal fun SettingsUsersSection() {
                         "commission" to user.commission,
                         "role" to user.role,
                         "status" to user.status,
+                        "saleLimits" to UserSaleLimits(perNumber = saleLimitPerNumber, total = user.saleLimitTotal),
                     ),
                 )
                 editingUser = null
@@ -200,6 +215,11 @@ internal fun SettingsUsersSection() {
                                     commission = user.commission,
                                     role = user.role,
                                     status = user.status,
+                                    saleLimitEnabled = (user.saleLimits?.perNumber ?: 0.0) > 0,
+                                    saleLimitPerNumber = user.saleLimits?.perNumber
+                                        ?.takeIf { it > 0 }
+                                        ?.let(::settingsJsNumber).orEmpty(),
+                                    saleLimitTotal = user.saleLimits?.total,
                                 )
                                 updateError = null
                             },
@@ -383,6 +403,27 @@ private fun UsersEditForm(
                 USERS_ROLE_OPTIONS,
                 { value -> onChange(state.copy(role = UserRole.valueOf(value))) },
             )
+        }
+        SettingsInlineToggle("Limitar venta por número", state.saleLimitEnabled) {
+            onChange(state.copy(saleLimitEnabled = !state.saleLimitEnabled))
+        }
+        Text(
+            if (state.saleLimitEnabled) "Máximo de piezas por número en cada sorteo."
+            else "SIN RESTRICCIÓN: este usuario puede vender cualquier cantidad.",
+            style = webText(TwSize.xs, FontWeight.Normal, Tw.slate400),
+        )
+        if (state.saleLimitEnabled) {
+            SettingsField("Máximo por número (piezas)") {
+                SettingsInput(
+                    state.saleLimitPerNumber,
+                    { value ->
+                        val filtered = value.filter { it.isDigit() || it == '.' || it == ',' }
+                        onChange(state.copy(saleLimitPerNumber = filtered))
+                    },
+                    placeholder = "Ej. 10",
+                    keyboardType = KeyboardType.Decimal,
+                )
+            }
         }
         if (error != null) {
             Text(error, style = webText(TwSize.xs, FontWeight.Bold, Tw.rose400))
